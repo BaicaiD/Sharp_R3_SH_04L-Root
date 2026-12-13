@@ -717,3 +717,94 @@ pi2 的 owner，理论上不可达；因此实际可用的仍是重新设计环�
 2. 若要继续 requeue 路线，唯一有信息量的手段是**内核侧打点**
    （改 `kernel/futex.c` 加 `printk`，重新编译 `Image` 刷 boot —— 成本高但能一次定位）
 3. 否则转 C，用已有的泄漏与页能力套别的写原语
+
+## 10. 上游 PoC 对照（2026-12-14 下午）
+
+### 10.1 找到同代上游
+
+- [yijiacloud/GhostLock-OPPO-PCKM00](https://github.com/yijiacloud/GhostLock-OPPO-PCKM00)
+  —— **OPPO PCKM00 / SM6150 / 4.14.180**，与我们的 SM8150 / 4.14.190 同代
+- 其文件布局（`main.c` / `fops.c` / `pipe.c` / `root.c` / `util.c` / `slide.c` /
+  `su_daemon.c`）与本仓库 `exploit/src` **完全一致**，KernelSnitch 也内嵌其中
+- 上游自述可靠性 **~97%，~5 秒**，说明这条路是通的
+
+上游 README 点明了覆盖载体：
+
+> The free'd `rt_mutex_waiter` (allocated on the kernel stack) is
+> **re-interpreted as an attacker-controlled `fd_set` copied in by `pselect()`**
+
+**不是 `sendmsg`。**
+
+### 10.2 修掉一个真实配置错误：`PSELECT_WAITER_WORD_SHIFT`
+
+`sh04l/target.h` 原本写的是 **2**，而其它所有设备（`k419` / `aquos_r5g` /
+`core/target.h`）都是 **0**。
+
+fd_set 在栈上是 in/out/ex 三个连续 set，每个 set
+`words_per_set = ceil(320/64) = 5` 个 64-bit word，合计 `global_word 0..14`。
+`global_word = shift + waiter_word`：
+
+| shift | `waiter_word=13` → `global_word` | `set_idx` | 结果 |
+|:--:|:--:|:--:|:--|
+| 2 | 15 | 3 | **越界，`return 0`** |
+| 0 | 13 | 2 | ✓ 落进 `ex` |
+
+这正是日志里那两行一直存在、却从没被当作问题处理的警告：
+
+```
+[-] pselect cannot place lock       waiter_word=13 global_word=15 words_per_set=5 nfds=320
+[-] pselect cannot place wake_state waiter_word=14 global_word=16 words_per_set=5 nfds=320
+```
+
+**所有 fake waiter 字段都放不进 fd_set，pselect 路线被静默放弃、退回 `sendmsg`**
+——而 `sendmsg` 那条路我们花了很多轮证明走不通。
+
+改成 `0` 之后：
+
+```
+[*] pselect route setup shift=0 page=... ex2=fffffff0914c3200 ex3=fffffff0914c1350
+```
+
+`ex2 = fake_task`、`ex3 = fake_lock` —— 字段就位。
+
+### 10.3 仍然存在的差异
+
+```
+[*] requeue_pi returned ret=-1 errno=35       <- EAGAIN
+[*] consumer sched_setattr(tid=9304 nice=19) ret=0 errno=0
+[-] enforce=1, retrying
+```
+
+构造三方对照：
+
+| | waiter / B | owner / A | requeue |
+|:--|:--|:--|:--|
+| 上游 4.14.180 | 持 `pi_chain`，等 `f_wait`→`pi_target` | 持 `pi_target`，阻塞 `pi_chain` | `val3 = 0` |
+| 本仓库 | 持 `pi3`，等 `plain`→`pi2` | 持 `pi2`，阻塞 `pi3` | `val3 = 0` |
+
+**结构完全一致**，所以 EAGAIN 不能归因于构造。剩下的差异只有：
+
+1. 内核版本 4.14.180 vs 4.14.190（可能 QC 回移了某处改动）
+2. `ROUTE_WAIT_SECONDS` / `PSELECT_*` 等常量未逐个对齐
+
+### 10.4 上游的 timeout 写法（重要）
+
+```c
+clock_gettime(CLOCK_MONOTONIC, &timeout);
+timeout.tv_sec += ROUTE_WAIT_SECONDS;          /* 绝对时间 */
+futex_op(&f_wait, FUTEX_WAIT_REQUEUE_PI, 0, &timeout, &f_pi_target, 0);
+```
+
+futex 的 timeout 按**相对时间**解释，而这里传的是"系统已运行秒数 + N"，
+因此实际等效于**近乎无限期等待**。这就解释了为什么上游不需要信号唤醒，
+而本仓库传相对 5 秒会 1 ms 就 ETIMEDOUT（见 9.17）。
+
+### 10.5 下一步
+
+1. 把 `main.c` 的 `run_main_route_threads()` 与上游逐行 diff —— 上游是全绿路径，
+   差异点就是 EAGAIN 的嫌疑
+2. 重点核对 `ROUTE_WAIT_SECONDS`、`PSELECT_CONSUMER_NICE`、
+   `PSELECT_CONSUMER_BURST_CALLS`、`CONSUMER_MAX_CALLS`、
+   `PSELECT_ENTER_DELAY_USEC`、`futex_op` 的封装（尤其是第 6 个参数）
+3. 若 diff 无差异，则问题在 4.14.190 与 4.14.180 的内核差异，
+   届时再用内核打点定位
