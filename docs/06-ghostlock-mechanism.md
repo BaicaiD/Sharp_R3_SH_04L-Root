@@ -938,3 +938,57 @@ waiter 自己的线程上，`T` 也是它自己的栈基址。线程是对的。
    的行为，而不是只看符号偏移。
 3. 备选：改走 mode 4（`ashmem_fops` 重定向，上游主路径），
    拿到任意读写后再改 cred，不依赖"单次清零"这个形状。
+
+### 12.5 `struct selinux_state` 布局更正（重要）
+
+```c
+struct selinux_state {
+	bool disabled;                 /* offset 0，**无条件声明** */
+#ifdef CONFIG_SECURITY_SELINUX_DEVELOP
+	bool enforcing;                /* offset 1 */
+#endif
+	bool checkreqprot;             /* offset 2 */
+	bool initialized;              /* offset 3 */
+	bool policycap[__POLICYDB_CAPABILITY_MAX];
+	bool android_netlink_route;
+	struct selinux_avc *avc;
+	struct selinux_ss *ss;
+};
+```
+
+`.config`：`CONFIG_SECURITY_SELINUX_DISABLE is not set`、`CONFIG_SECURITY_SELINUX_DEVELOP=y`。
+
+**关键：`disabled` 不在 `#ifdef` 里，无条件存在。** 所以：
+
+- `SELINUX_ENFORCING_OFF = 0x2822308`（减 delta 后 `0x2821b08`）指向的是
+  **`selinux_state` 基址 / `disabled` 字段**
+- **`enforcing` 在基址 `+1`**
+
+此前文档里"enforcing at +0"的说法作废。零写是 8 字节
+（`*(u64 *)target = 0`），覆盖 `+0..+7`，`+1` 的 `enforcing` 仍在其中。
+
+### 12.6 零写形状核对（结论：正确）
+
+`node = &waiter->pi_tree = T-0x178`：
+
+| 字段 | 地址 | 来源 | 值 |
+|:--|:--|:--|:--|
+| `__rb_parent_color` | `T-0x178` | `iov[7].iov_base` | `(target-8)\|1` |
+| `rb_right` | `T-0x170` | `iov[7].iov_len` | `0` |
+| `rb_left` | `T-0x168` | `name[0x00]`（memset 0） | `0` |
+
+`rb_left == rb_right == 0` → `rb_erase` 走"至多一个子节点"的中路 →
+`__rb_change_child(node, NULL, parent, root)` 一定会执行。
+`parent = target - 8`，`parent` 为黑色（`pc & 1`）→ 不做 rebalance。
+
+**形状与地址都成立，所以现在只剩两种可能：**
+
+1. `rb_erase` 之前就退出了：`task_has_pi_waiters()` 为假
+   （`fake_task->pi_waiters.rb_root.rb_node == 0`），
+   `rt_mutex_dequeue_pi()` 直接 return，一个字节都不会写
+2. `*(target - 8) == node`，写落到了 `*(target - 8)` 而不是 `*(target)`
+
+第 1 条可直接查：`util.c` 里 `FAKE_TASK_PI_WAITERS_OFF` 的两次 `put64`
+分别是 `fake_w0 + FAKE_WAITER_PI_TREE_ENTRY_OFF`（`rb_root.rb_node`）与同值
+（`rb_leftmost`）。若 `FAKE_TASK_PI_WAITERS_OFF` 本身有偏差，
+`task_has_pi_waiters()` 就会返回假。
