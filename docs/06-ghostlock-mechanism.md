@@ -367,3 +367,69 @@ CMP_REQUEUE_PI -> 1 errno=0
 `rt_mutex_owner(lock) == top_task`（需要 A 阻塞，正是当前卡点），还有
 `lock == orig_lock` —— 如果能构造链回到 `pi2` 本身，就不需要 A 阻塞，
 也就能绕开整个 `attach_to_pi_state` 的 EAGAIN 问题。
+
+### 9.7 第四轮：去掉 E 仍 EAGAIN，但 nudge 稳定崩溃
+
+```
+（UAF_NOE=1）
+pre-requeue values: plain=0 pi2=0x80000e16 pi3=0x80000e15 self=3604
+CMP_REQUEUE_PI -> -1 errno=35
+B still blocked in WAIT_REQUEUE_PI (requeue did not land)
+nudging B (tid=3605) with sched_setattr(nice=1)
+sched_setattr(B) -> 0 errno=0
+（随后 adb 掉线，设备 panic）
+```
+
+两个新事实：
+
+1. **`pi2` 的 `FUTEX_WAITERS` 位与 E 无关。** 去掉 E 之后它仍然存在
+   （`0x80000e16`），来源是 `futex_requeue()` 以 `set_waiters=1` 调用
+   `futex_lock_pi_atomic()`，由内核自己置位。所以 9.5/9.6 里"EAGAIN 归因到
+   E"的推断是错的 —— 那个位在最小复现里之所以没有，只是因为那条路径走了
+   `ret == 1` 提前返回，没有落到 put-waiters 的地方。
+
+2. **`sched_setattr(B)` 返回 0 之后设备稳定 panic，可复现（两次）。**
+   `sched_setattr` 返回 0 说明 `__sched_setscheduler()` 没有拒绝这次请求，
+   于是 `rt_mutex_adjust_pi(B)` 确实被执行了，读到了 `B->pi_blocked_on`。
+   它在解引用后崩溃，说明这个指针指向的内容已经不可用 ——
+   **这正是 CVE 描述的那个悬空指针**。
+
+### 9.8 修正后的判断
+
+`CMP_REQUEUE_PI` 返回 EAGAIN 并不等于 "`rt_mutex_start_proxy_lock()` 没执行"。
+`futex_requeue()` 的结构是：
+
+```c
+ret = futex_proxy_trylock_atomic(...);
+switch (ret) { case 0: break; case -EAGAIN: ... }
+...
+ret = rt_mutex_start_proxy_lock(&pi_state->pi_mutex, this->rt_waiter, this->task);
+if (ret == 1) { ...; continue; }
+else if (ret) { this->pi_state = NULL; put_pi_state(pi_state); break; }
+```
+
+`ret == 1` 的路径（原子拿到锁）会在 `futex_proxy_trylock_atomic()` 内部
+`requeue_pi_wake_futex()` 之后就 `continue`，**不会**进入
+`rt_mutex_start_proxy_lock()`。而最小复现正是这种情况（`pi` 无 WAITERS 位、
+原子 trylock 成功、返回 1）。
+
+死锁构造里 `pi2` 被 `A` 持有，原子 trylock 必然失败，于是**会**进入
+`rt_mutex_start_proxy_lock()` → `task_blocks_on_rt_mutex()` 设置
+`B->pi_blocked_on = &rt_waiter` → 链走 `-EDEADLK` → `remove_waiter()`
+清错对象。
+
+也就是说：**UAF 很可能已经成立，EAGAIN 只是 `futex_requeue()` 在外层
+某个检查上返回给用户态的错误码，与 rollback 是否发生无关。**
+
+### 9.9 下一步：直接接 sendmsg
+
+既然 `nudge` 已经能稳定打到悬空指针，就不必再纠结 EAGAIN：
+
+1. 在 `thread_b` 的 `WAIT_REQUEUE_PI` 返回之后（不论返回码），
+   让 **B 自己**调用 `sendmsg`，覆盖 `T-0x190` 处的假 waiter
+   （`SMC_OFF_TASK` / `SMC_OFF_LOCK` / `iov[7]`，即已有布局）
+2. 再由主线程 `sched_setattr(B)` 触发
+3. 预期从"崩溃"变成"可控写"
+
+这一步不需要新的内核知识，只是把 `sendmsg_carrier.c` 已有的载体接到
+`thread_b` 上。
