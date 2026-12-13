@@ -665,3 +665,55 @@ E 和 `FUTEX_WAITERS` 位都被排除。**唯一与成功/失败同步变化的�
 实现方式是让 `pi2` 的 owner 自己也阻塞在 `pi2` 上 —— 那需要 `top_task`
 与 `rt_mutex_owner(lock)` 是同一个 task，即 B 既是 pi2 的 waiter 又是
 pi2 的 owner，理论上不可达；因此实际可用的仍是重新设计环的形状。
+
+### 9.21 方案 A 被证伪：A 存在且状态正常
+
+在 requeue 前打印 A 的 `/proc/self/task/<tid>/stat`：
+
+```
+[469117] A tid=3727 exists=1 state= S blocked_flag=1
+[469117] pre-requeue values: plain=0 pi2=0x80000e8f pi3=0x80000e8e self=3725
+[469419] CMP_REQUEUE_PI try 0 -> -1 errno=35
+```
+
+`pi2` 里的 tid `0xe8f = 3727` 与 A 的 `gettid` 完全一致，A 的状态是 `S`
+（睡眠在 `pi3` 上），`/proc` 里存在。
+
+于是 `attach_to_pi_owner()` 的三条 EAGAIN 出口全部失效：
+
+| 出口 | 判定 |
+|:--|:--|
+| `if (!pid) return -EAGAIN;` | 排除（`0xe8f != 0`） |
+| `if (!p) return handle_exit_race(...)` | **排除（A 存在）** |
+| `if (p->futex_state != FUTEX_STATE_OK)` | **排除（`FUTEX_STATE_OK == 0`，A 是 S 态）** |
+
+**结论：`attach_to_pi_owner()` 应当返回 0，EAGAIN 不出现在这里。**
+
+### 9.22 由此暴露的矛盾
+
+- 无 E 时（`UAF_NOE=1`）走的是 `attach_to_pi_owner()`，按 9.21 它应当成功
+- 但实测同样返回 EAGAIN
+
+**两者直接矛盾。** 说明 `futex_lock_pi_atomic() -> lookup_pi_state()`
+这条链上还有一处会返回 `-EAGAIN` 的地方，而 9.21 的排查没有覆盖到它。
+在用户态能观测的手段（`/proc`、futex 值回读、errno）已经全部用尽，
+无法再细分。
+
+### 9.23 方案评估更新
+
+| 方案 | 原估成功率 | 现估 | 原因 |
+|:--|:--:|:--:|:--|
+| A. 查清 owner 被判定不可用的原因 | 30% | **≈0** | 三条出口全部证伪，用户态已无可观测手段 |
+| B. 重新设计环走 `lock == orig_lock` | 10% | 10% | 未变，但工作量大 |
+| C. 换 CVE / 换写原语 | 未知 | **推荐** | 现有地基（KernelSnitch/页/栈载体）可复用 |
+
+### 9.24 移交建议
+
+本文件已经覆盖了从「KernelSnitch 修复」到「requeue EAGAIN」的全部路径，
+包括每一步的实测数据与被推翻的假设（9.1 - 9.23）。继续在这条 requeue 路径上
+投入的边际收益已经为负。下次开工应当：
+
+1. 先读 9.21-9.22，不要重复排查 `attach_to_pi_owner()`
+2. 若要继续 requeue 路线，唯一有信息量的手段是**内核侧打点**
+   （改 `kernel/futex.c` 加 `printk`，重新编译 `Image` 刷 boot —— 成本高但能一次定位）
+3. 否则转 C，用已有的泄漏与页能力套别的写原语
