@@ -433,3 +433,58 @@ else if (ret) { this->pi_state = NULL; put_pi_state(pi_state); break; }
 
 这一步不需要新的内核知识，只是把 `sendmsg_carrier.c` 已有的载体接到
 `thread_b` 上。
+
+### 9.10 第五轮：载体已接上，但 B 不返回
+
+已把 `sendmsg` 载体接到 `thread_b`：`WAIT_REQUEUE_PI` 返回后由 B 自己调
+`sample_kstack_T()` + `sendmsg_carrier_once()`，主线程再 `sched_setattr(B)`。
+入口改为 `run_uaf_probe()`，先做 `fit_slide_self()` 与
+`set_pselect_write_mode(selinux_enforcing, 0, 7)`。
+
+实跑：
+
+```
+[*] uaf: slide=0xb8a200000 kaslr_base=0xffffff8b92280000
+[*] uaf: write target=0xffffff8b94aa1b08 (kaslr_base+0x2821b08)
+pre-requeue values: plain=0 pi2=0x80000e0e pi3=0x80000e0d self=3596
+CMP_REQUEUE_PI -> -1 errno=35
+nudging B (tid=3597) with sched_setattr(nice=1)
+sched_setattr(B) -> 0 errno=0
+EXIT=0        ← 设备存活
+```
+
+`B returned` 与 `stack T=` 两条日志都没有出现，**说明 B 始终阻塞在
+`FUTEX_WAIT_REQUEUE_PI` 里，载体一次都没执行**。
+
+### 9.11 由此修正对前两次 panic 的解释
+
+`futex_requeue()` 失败时（EAGAIN）内核**不会唤醒** B 的
+`WAIT_REQUEUE_PI`。所以前两次"nudge 后 panic"发生在 B 仍然阻塞的状态：
+
+- `WAIT_REQUEUE_PI` 的 `rt_waiter` 初始 `lock = NULL`
+- `rt_mutex_adjust_pi(B)` → `waiter = B->pi_blocked_on` → 非空
+- `lock = waiter->lock` = **NULL**
+- `[5] raw_spin_trylock(&lock->wait_lock)` → NULL 解引用
+
+**所以那两次 panic 是 `rt_waiter->lock == NULL` 的空指针，不是 UAF。**
+
+这也说明 `B->pi_blocked_on` 在 `WAIT_REQUEUE_PI` 等待期间**本来就是非空的**，
+不能再用"nudge 后崩了"当作 UAF 成立的证据 —— 之前 9.7/9.8 的推断要撤回。
+
+### 9.12 结论与下一步
+
+要让链条走通，必须让 B 的 `WAIT_REQUEUE_PI` **真正返回**：
+
+| 途径 | 是否可用 |
+|:--|:--|
+| requeue 成功（`ret == 1`） | 不可用 —— 原子拿到锁就不会走 `start_proxy_lock`，无 rollback |
+| requeue 让 `start_proxy_lock` 返回非 0 | **目标**，但当前被 EAGAIN 挡在 lookup 阶段 |
+| 超时返回 | 不可用 —— `ETIMEDOUT` 不经过 requeue 逻辑 |
+
+所以仍然必须解决 `CMP_REQUEUE_PI` 的 EAGAIN。定位手段只剩一个方向还没试：
+**给内核侧打点不现实，改从用户态反推** —— 用 `strace` 不可行（内核态），
+但可以用一组不同 `vals` 的 requeue 反复试，观察 EAGAIN 是否随
+`*uaddr1`/`nr_wake`/`nr_requeue` 变化，从而判断它到底来自
+`futex_requeue()` 的 `curval != *cmpval`，还是 `attach_to_pi_*`。
+
+在此之前，探针的 `nudge` 步骤应当跳过（B 仍阻塞时 nudge 只会得到 NULL 解引用）。
