@@ -594,3 +594,74 @@ static long long now_ms(void) {
 按同一时钟排出来，才能判断 B 是不是真的提前退出了等待。
 
 在拿到这条时间线之前继续改代码都是在猜。
+
+### 9.17 时间戳定位：B 因为 timeout 语义在 1ms 内返回
+
+加 `uf_now_ms()`（CLOCK_MONOTONIC）后：
+
+```
+[283160] [B] about to call WAIT_REQUEUE_PI
+[283161] [B] WAIT_REQUEUE_PI returned -1 errno=110    <- 间隔 1ms
+[283178] E tid=3688 parked on pi2
+```
+
+`UAF_TIMEOUT_MS=5000` 完全没生效，B 立刻以 ETIMEDOUT 返回。
+**这就是所有 `CMP_REQUEUE_PI -> 0` 的真因**：B 从未进入 `hb1`，
+`futex_top_waiter()` 为 NULL，`futex_proxy_trylock_atomic()` 返回 0。
+
+改用信号（`sigaction` 不设 `SA_RESTART` + `pthread_kill(SIGUSR1)`）
+把 B 从等待里拉出来后，B 的 `state=S` 得到确认：
+
+```
+[327156] [B] about to call WAIT_REQUEUE_PI
+[327208] B tid=3701 state=S ...
+[327511] CMP_REQUEUE_PI try 0 -> -1 errno=35
+```
+
+### 9.18 决定性对比：唯一变量是"A 是否阻塞"
+
+| 场景 | `A` 状态 | `*pi2` | requeue |
+|:--|:--|:--|:--:|
+| 最小复现（`--requeue-min`） | 持有 pi2，**不阻塞** | `0x00000e28` | **1** |
+| 死锁构造（`UAF_NOE=1`，无 E） | 持有 pi2，**阻塞在 pi3** | `0x00000e81` | **EAGAIN** |
+| 死锁构造（有 E） | 同上 | `0x80000e76` | **EAGAIN** |
+
+E 和 `FUTEX_WAITERS` 位都被排除。**唯一与成功/失败同步变化的是
+“A 是否阻塞在 pi3”。**
+
+### 9.19 EAGAIN 只可能来自 `handle_exit_race()`
+
+`attach_to_pi_owner()` 里能返回 `-EAGAIN` 的地方只有：
+
+```c
+	pid_t pid = uval & FUTEX_TID_MASK;
+	if (!pid)
+		return -EAGAIN;                       /* ① 已排除，0xe81 != 0 */
+	p = futex_find_get_task(pid);
+	if (!p)
+		return handle_exit_race(uaddr, uval, NULL);      /* ②A 查不到 */
+	...
+	if (unlikely(p->futex_state != FUTEX_STATE_OK))      /* ②B 非 OK */
+		return handle_exit_race(uaddr, uval, p);
+```
+
+两种前提都指向同一件事：**A 被内核判断为"不可用的 owner"** ——
+要么 `futex_find_get_task(A)` 找不到，要么 `A->futex_state != FUTEX_STATE_OK`。
+而 A 明明活着、tid 完全对得上（`getpid` 与 `*pi2` 一致）。
+
+### 9.20 下一步
+
+在用户态能做的只剩一件事：**把 A 的阻塞方式换掉**。
+目前 A 是「持有 pi2 后阻塞在 pi3 上」，正是这个阻塞让 A 的
+`pi_blocked_on` 非空。如果 `futex_state` 的判定与 `pi_blocked_on` 有关，
+就应当改成：
+
+- 让 A 阻塞在一个 **非 PI** 的 futex 上（不产生 `pi_blocked_on`，但仍
+  让死锁环在 PI 链上成立 —— 这需要重新设计环的形状）；或
+- 放弃"A 阻塞"这个必要条件，改用 `-EDEADLK` 的另一个出口
+  `lock == orig_lock`（链走回 pi2 自身）。
+
+后者更干净：不需要 A 阻塞，也就不存在这个 EAGAIN。
+实现方式是让 `pi2` 的 owner 自己也阻塞在 `pi2` 上 —— 那需要 `top_task`
+与 `rt_mutex_owner(lock)` 是同一个 task，即 B 既是 pi2 的 waiter 又是
+pi2 的 owner，理论上不可达；因此实际可用的仍是重新设计环的形状。
