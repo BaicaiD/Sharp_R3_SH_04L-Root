@@ -270,3 +270,43 @@ values: plain=0 pi2=3621 pi3=-2147480028
    需要确认 B 的 `LOCK_PI(pi3)` 写入的到底是不是 B 自己的 tid。
 3. `-EDEADLK` 一旦确认（`B returned -1 errno=35`），就可以接
    `sendmsg` 覆盖 + `sched_setattr(B)`，即第 4 节的第 (3)(4) 步。
+
+### 9.4 第二轮（加了 E 线程与值回读）
+
+```
+[B] tid=3677 LOCK_PI(pi3) ret=0, *pi3=3677 (0x00000e5d)
+[A] tid=3678 LOCK_PI(pi2) ret=0, *pi2=3678 (0x00000e5e)
+E tid=3679 parked on pi2, *pi2=0x80000e5e
+B tid=3677 state=S ...
+pre-requeue values: plain=0 pi2=0x80000e5e pi3=0x80000e5d self=3676
+CMP_REQUEUE_PI -> -1 errno=35
+B still blocked in WAIT_REQUEUE_PI (requeue did not land)
+（随后 nudge B 时设备 panic）
+```
+
+结论：
+
+- 三角完全成立：B 持 `pi3`(3677)、A 持 `pi2`(3678) 并阻塞在 `pi3`、
+  E 阻塞在 `pi2`、B 阻塞在 `WAIT_REQUEUE_PI`
+- `pi2` / `pi3` 都带上了 `FUTEX_WAITERS`，值全部符合预期
+- `sched_setattr` 的 policy 已修为 3，返回 0
+- **`CMP_REQUEUE_PI` 仍然 EAGAIN**，且 `plain(0) == val3(0)` 排除掉了
+  `futex_requeue()` 里 `curval != *cmpval` 那条出口
+
+已排除的假设：
+
+| 假设 | 结论 |
+|:--|:--|
+| `curval != val3`（line 97） | 排除，两者都是 0 |
+| `attach_to_pi_owner` 找不到 owner / pid 不符 | 排除 —— 加 E 之后走的是 `attach_to_pi_state`，pid 3667/3678 都对得上 |
+| `sched_policy` 写错导致 nudge 无效 | 已修，返回 0 |
+
+剩余怀疑：`attach_to_pi_state()` 内部 `get_futex_value_locked(&uval2, uaddr)`
+之后的 `uval != uval2`（这是该路径下唯一还返回 `-EAGAIN` 的点）。
+需要确认两次读取之间 `*pi2` 是否被改写 —— 可能是 E 的 `LOCK_PI(pi2)`
+在 requeue 之后才真正落进 `hb2`，导致前后两次读到的 `FUTEX_WAITERS` 位不一致。
+验证方式：在 E 落位后、requeue 前，把 `*pi2` 连续读两次并打印。
+
+另一个待分辨现象：`nudge B` 时设备 panic。由于 EAGAIN 表示 requeue 没有
+走到 `rt_mutex_start_proxy_lock()`，理论上不应产生 UAF，这次 panic 的
+来源需要单独确认（可能是 A/E 线程的 PI 状态在进程退出时被清理导致）。
