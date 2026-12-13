@@ -992,3 +992,95 @@ struct selinux_state {
 分别是 `fake_w0 + FAKE_WAITER_PI_TREE_ENTRY_OFF`（`rb_root.rb_node`）与同值
 （`rb_leftmost`）。若 `FAKE_TASK_PI_WAITERS_OFF` 本身有偏差，
 `task_has_pi_waiters()` 就会返回假。
+
+## 13. 载体位置彻底定死（本轮最大成果）
+
+### 13.1 反汇编算出 rt_waiter 的真实位置
+
+```
+el0_svc         sub sp, sp, #320   (0x140, S_FRAME)  →  T
+sys_futex       sub sp, sp, #112   (0x070)            →  T - 0x070
+do_futex        sub sp, sp, #496   (0x1F0)            →  T - 0x260
+                                                     rt_waiter 在这里
+```
+
+`do_futex` 内部：`q` 在 `sp+0x58`、`hb` 在 `sp+0xC8`，
+`rt_waiter`（80 字节）占 `sp+0x00..0x50`。
+
+**`rt_waiter = T - 0x260`，不是此前一直用的 `T - 0x190`（差 0xD0）。**
+
+### 13.2 这解释了此前所有失败
+
+| 载体 | 覆盖位置 | 距 `rt_waiter`(T-0x260) |
+|:--|:--|:--|
+| `sendmsg` 的 `address` | `T-0x168` | 差 0xF8，方向反 |
+| `sendmsg` 的 `iovstack` | `T-0x1e8` | 差 0x78 |
+| **`pselect` 的 `stack_fds`** | **`T-0x260`** | **0 ✓** |
+
+**`sendmsg` 在结构上够不到 `rt_waiter`** —— `waiter->lock` 从来没被改成
+`fake_lock`，`next_lock` 是残留值，链在 `[3]`/`[4]` 就退了。
+**这也解释了为什么设备一直不崩：从没走到 `raw_spin_trylock(&垃圾)`。**
+
+### 13.3 pselect 的栈帧恰好重合
+
+```
+sys_pselect6      sub sp, sp, #160   (0xA0)
+core_sys_select   sub sp, sp, #448   (0x1C0)
+                  ──────────────────
+                  合计 0x260   →  stack_fds 起点 = rt_waiter 起点
+```
+
+### 13.4 shift = -6
+
+`global_word = shift + waiter_word`；`waiter_word=13` 对应 `lock`
+（`rt_waiter+0x38` = word 7），所以 `shift = 7 - 13 = -6`。
+
+实测日志证实：
+
+```
+pselect route setup shift=-6 ...
+in0=0 in1=0 in2=0 in3=0 out0=0 out2=ffffffc4xxxxxxxx(fake_lock)
+```
+
+- `in0/in1/in2` = `T-0x260/-0x258/-0x250` = `waiter->tree_entry` 三个字 = **全 0**
+- `out2` = `T-0x228` = `rt_waiter+0x38` = **`waiter->lock` = `fake_lock`** ✓
+
+**载体的每一个目标都精确命中。**
+
+### 13.5 零写形状也确认正确
+
+```
+skb payload: write_pc=0xffffff8830ea1b01 right=0 left=0 zero=1 mode=7
+             target  =0xffffff8830ea1b08
+```
+
+`write_pc = target-8|1`，`right=left=0` —— 正是 `__rb_change_child`
+需要的「父节点 target-8、红、双子为空」。
+
+### 13.6 但写仍然不落地
+
+| 可观测项 | 值 | 期望 |
+|:--|:--|:--|
+| `fake_w0->pi_tree` 三件套 | `target-8\|1, 0, 0` | ✓ |
+| `waiter->lock` | `fake_lock` | ✓ |
+| `waiter->tree_entry` | 全 0 | ✓ |
+| `fd_set` 入内核栈 | ✓（EFAULT 在拷贝后） | ✓ |
+| `-EDEADLK` / 悬空 | ✓ | ✓ |
+| **`*(selinux_state) = 0`** | **无** | ✗ |
+
+### 13.7 结论
+
+**用户态可观测的每一个量都已经是正确值，写就是不发生。**
+剩下的差异只能在内核里（`[11]` 的实际分支、`rb_erase` 是否被调用），
+而打点这条路已被排除（boot 不可刷）。
+
+**这条 requeue 路径在用户态确实到底了** —— 但与前几轮不同：这次不是
+"某个参数没找对"，而是**所有参数都被逐一证实正确**之后仍然不写。
+这意味着差距在一个用户态根本无法观测的内核内部状态上。
+
+### 13.8 移交
+
+`exploit/src/` 里的代码已包含本轮全部修复（`fops.c` 的日志、
+`util.c` 的零写形状、`target.h` 的 `shift`、状态门控、KernelSnitch 修复）。
+下次若要继续，最短的路径是内核打点三行 `pr_err`；
+否则应转其它写原语 / 其它 CVE。已有的泄漏与页能力可完整复用。
