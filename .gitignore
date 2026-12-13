@@ -1,0 +1,30 @@
+# 大文件 / 二进制产物
+*.so
+*.o
+*.a
+ghostlock-*
+kgsl25664-*
+pmtest
+out/
+build/
+
+# 设备 dump / 内核镜像
+*.bin
+*.img
+vmlinux
+kernel.elf
+*.tar.gz
+*.zip
+
+# 凭证
+.dsh-ssh/
+*.pem
+*_key
+gh_token.txt
+.secrets/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store
