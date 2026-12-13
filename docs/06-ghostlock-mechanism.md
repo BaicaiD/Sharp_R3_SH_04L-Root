@@ -808,3 +808,68 @@ futex 的 timeout 按**相对时间**解释，而这里传的是"系统已运行
    `PSELECT_ENTER_DELAY_USEC`、`futex_op` 的封装（尤其是第 6 个参数）
 3. 若 diff 无差异，则问题在 4.14.190 与 4.14.180 的内核差异，
    届时再用内核打点定位
+
+## 11. LTP 官方 reproducer 对照（最权威参考）
+
+来源：[LTP PATCH v2 2/2 cve: add CVE-2026-43499 reproducer](https://lore.kernel.org/ltp/20260803-cve-ghostlock-v2-2-b60588853140@suse.com/)（Andrea Cervesato，基于 NebuSec 的写稿与开源 PoC）
+
+### 11.1 它给出了我们缺的那一步
+
+```c
+TST_THREAD_STATE_WAIT(owner_tid, 'S', 10000);     /* 等 owner 真正阻塞 */
+TST_CHECKPOINT_WAKE(CP_OWNER_BLOCKED);
+TST_THREAD_STATE_WAIT(waiter_tid, 'S', 10000);    /* 等 waiter 真正阻塞 */
+TEST(futex_cmp_requeue_pi(&f_wait, &f_pi_target));
+if (TST_RET != -1 || TST_ERR != EDEADLK)
+        tst_brk(TBROK | TTERRNO, "FUTEX_CMP_REQUEUE_PI did not return -EDEADLK");
+```
+
+**它不靠 `usleep` 猜，而是轮询 `/proc/<tid>/stat` 直到状态是 `'S'`。**
+而且断言的目标值是 **`-EDEADLK`**，不是 `EAGAIN`。
+
+### 11.2 已按此修正
+
+`main.c` 新增 `wait_thread_state(tid, 'S', ms)`，`run_main_route_threads()` 里改为：
+
+```c
+int o_ok = wait_thread_state(owner_tid, 'S', 5000);
+int w_ok = wait_thread_state(waiter_tid, 'S', 5000);
+pr_info("requeue gate: owner(tid=%d) blocked=%d waiter(tid=%d) blocked=%d\n", ...);
+```
+
+实测：
+
+```
+[*] requeue gate: owner(tid=20427) blocked=1 waiter(tid=20426) blocked=1
+[*] requeue_pi returned ret=-1 errno=35
+```
+
+**门控确认两个线程都真的睡下去了，requeue 依然 EAGAIN。**
+
+### 11.3 逐项比对结论
+
+| 项 | LTP | 本仓库 | 一致 |
+|:--|:--|:--|:--:|
+| waiter 先持 `f_pi_chain` | ✓ | ✓ | ✓ |
+| owner 持 `f_pi_target` 后阻塞 `f_pi_chain` | ✓ | ✓ | ✓ |
+| waiter 等 `f_wait`，`uaddr2 = f_pi_target` | ✓ | ✓ | ✓ |
+| waiter timeout | `CLOCK_MONOTONIC + 10s` | `CLOCK_MONOTONIC + 1s` | ✓（都是绝对时间） |
+| requeue 参数 | `val=1, timeout=1, val3=0` | 同 | ✓ |
+| requeue 前确认双方 `S` 态 | ✓ | ✓（本轮新增） | ✓ |
+| **requeue 返回** | **`-EDEADLK`** | **`-EAGAIN`** | ✗ |
+
+### 11.4 结论
+
+用户态可调的东西已经全部对齐：拓扑、参数、时序门控、pselect 载体。
+唯一剩下的差异是 **4.14.190 与 4.14.180/上游目标内核的行为差异** ——
+内核在到达 `-EDEADLK` 之前就从 `futex_proxy_trylock_atomic()` 返回了 `EAGAIN`。
+
+而内核打点这条路已被排除（设备 boot 不可刷）。
+
+**因此：在这台设备上继续走 requeue 路径，用户态已经没有可动的地方。**
+下一步只有两个方向：
+
+1. **换写原语 / 换 CVE**（推荐，见 10.5 之后的讨论）
+2. 找到一个不依赖 `futex_requeue()` 就能触发 `-EDEADLK` rollback 的形状
+   —— 但 9.19 已证明该 rollback 只存在于 `rt_mutex_start_proxy_lock()`
+   的 proxy 路径，而它是 `futex_requeue()` 独占的
