@@ -310,3 +310,60 @@ B still blocked in WAIT_REQUEUE_PI (requeue did not land)
 另一个待分辨现象：`nudge B` 时设备 panic。由于 EAGAIN 表示 requeue 没有
 走到 `rt_mutex_start_proxy_lock()`，理论上不应产生 UAF，这次 panic 的
 来源需要单独确认（可能是 A/E 线程的 PI 状态在进程退出时被清理导致）。
+
+### 9.5 第三轮：最小复现成功，EAGAIN 归因到 `FUTEX_WAITERS`
+
+新增 `--requeue-min`：A 持 `pi` 但不阻塞，B 在 `plain` 上 `WAIT_REQUEUE_PI`，
+D 发 `CMP_REQUEUE_PI`。
+
+```
+[minA] LOCK_PI(pi) -> 0
+after A holds: pi=0x00000e28 plain=0x00000000
+before requeue: pi=0x00000e28 plain=0x00000000
+CMP_REQUEUE_PI -> 1 errno=0
+  => syscall arguments are correct
+```
+
+**结论：syscall 参数结构没问题**（`val=nr_wake`、`timeout=(void*)nr_requeue`、
+`val3=*uaddr1` 的映射都对）。
+
+`attach_to_pi_state()` 全文里唯一的 `-EAGAIN` 是：
+
+```c
+	if (get_futex_value_locked(&uval2, uaddr))
+		goto out_efault;
+	if (uval != uval2)
+		goto out_eagain;
+```
+
+而两次实验的差异**精确落在 `FUTEX_WAITERS` 位上**：
+
+| 场景 | `*pi2` | pi2 上有 waiter | 结果 |
+|:--|:--|:--:|:--:|
+| 最小复现 | `0x00000e28` | 否 | **1 ✓** |
+| 死锁构造（加了 E） | `0x80000e37` | 是 | **EAGAIN** |
+
+所以 EAGAIN 与"`pi2` 上存在等待者"强相关，而不是 `curval`/`val3` 比较，
+也不是 owner pid。
+
+### 9.6 由此得出的判断
+
+`attach_to_pi_state()` 拿 `pi_mutex.wait_lock` 前后各读一次 `*uaddr2`，
+两次之间只有这把锁被获取。`*pi2` 由谁改？只有 `futex_lock_pi` 写 owner、
+`futex_unlock_pi` 写 0。死锁构造里 A 持着 `pi2` 且阻塞在 `pi3`，没人解锁。
+
+因此剩下的两种可能：
+
+1. `futex_proxy_trylock_atomic()` 里 `curval` 实际读的地址与我以为的不同
+   （函数名未在源码里以 `futex_proxy_trylock_atomic` 出现，需按实际符号再核）；
+2. E 在 `hb2` 上的 `pi_state` 与 `pi2` 的 `pi_state` 不是同一个对象，
+   于是 `uval(0x80000e37)` 与 `uval2` 的有效位对不上。
+
+下一步应当先 `grep -n "proxy_trylock_atomic\|trylock_atomic" kernel/futex.c`
+确认真实函数名与它读的是 `uaddr1` 还是 `uaddr2`，再决定是放弃 E 还是换
+死锁形状。
+
+备用方向：`rt_mutex_adjust_prio_chain()` 的 `-EDEADLK` 有两个出口，除了
+`rt_mutex_owner(lock) == top_task`（需要 A 阻塞，正是当前卡点），还有
+`lock == orig_lock` —— 如果能构造链回到 `pi2` 本身，就不需要 A 阻塞，
+也就能绕开整个 `attach_to_pi_state` 的 EAGAIN 问题。
