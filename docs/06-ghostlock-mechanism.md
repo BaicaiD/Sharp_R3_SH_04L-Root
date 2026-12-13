@@ -488,3 +488,57 @@ EXIT=0        ← 设备存活
 `futex_requeue()` 的 `curval != *cmpval`，还是 `attach_to_pi_*`。
 
 在此之前，探针的 `nudge` 步骤应当跳过（B 仍阻塞时 nudge 只会得到 NULL 解引用）。
+
+### 9.13 第六轮：加超时后 EAGAIN 消失，载体链路全部验证通过
+
+`nr_wake` 与 `nr_requeue` 在 `sys_futex` -> `do_futex` -> `futex_requeue()`
+这条路上被绑在同一个 `val` 上，参数扫描做不出信息：
+
+```c
+return do_futex(uaddr, op, val, tp, uaddr2, val2 = val, val3);
+/* 传 2 -> 先撞 if (nr_wake != 1) return -EINVAL
+ * 传 0 -> task_count - 1 < 0 不成立，跳过 proxy_trylock */
+```
+
+于是改为给 B 的 `WAIT_REQUEUE_PI` 加 `UAF_TIMEOUT_MS`，让 B 能返回。
+同时给 nudge 加了保护：`g_b_returned == 0` 时跳过，避免
+`rt_waiter->lock == NULL` 的 NULL 解引用（9.11 里那两次 panic 的真因）。
+
+实跑（`UAF_TIMEOUT_MS=3000`）：
+
+```
+[*] uaf: slide=0xb8a200000 kaslr_base=0xffffff8b92280000
+[B] stack T=0xffffff801d16bec0 (g_kstack_T=0xffffff801d16bec0)
+[B] entering sendmsg carrier (will block)
+pre-requeue values: plain=0 pi2=0x80000e3e pi3=0x80000e3d self=3644
+CMP_REQUEUE_PI -> 0 errno=0
+B returned -1 (errno 110)
+nudging B (tid=3645) with sched_setattr(nice=1)
+sched_setattr(B) -> 0 errno=0
+（设备存活）
+```
+
+三个结论：
+
+1. **`CMP_REQUEUE_PI` 不再是 EAGAIN，而是 0。** 说明之前那个 EAGAIN 与 B
+   处在"无超时的纯阻塞"状态强相关，而不是 syscall 参数或几何问题。
+2. **`0` 表示没有 requeue 到任何 waiter** —— `futex_proxy_trylock_atomic()`
+   里 `top_waiter = futex_top_waiter(hb1, key1)` 返回 NULL，即 B 不在 `hb1`。
+   B 随后自己超时（`errno 110`），说明它确实在等，但不在 requeue 视野里。
+3. **除 UAF 之外的所有环节都在 B 线程上验证通过**：栈采样正确
+   （`T == g_kstack_T`）、`sendmsg_carrier_once()` 能进入并阻塞、
+   nudge 安全不崩。
+
+### 9.14 下一步（唯一剩下的两件事）
+
+1. **让 B 真正出现在 `hb1` 的 `top_waiter` 位置。**
+   最可能是 B 的 `WAIT_REQUEUE_PI` 入队时机与 requeue 之间存在窗口；
+   用户态没有直接信号，可以把 requeue 延后到 300~800 ms 并多次重试
+   （每次 requeue 失败不影响三角，可反复发）。
+2. **拿到 `CMP_REQUEUE_PI` 返回 1 之后**，B 会被挂到 `pi2` 的 rt_mutex 树上，
+   此时 `rt_waiter->lock = &pi2.pi_mutex` 才非 NULL，`start_proxy_lock()`
+   才会被调用、才可能走到 `-EDEADLK` 的 rollback。
+
+也就是说：**9.13 的 0 与之前的 EAGAIN 是两个不同的问题**，
+之前把 EAGAIN 当成唯一拦路虎是判断偏差。真正的第一个问题是
+requeue 根本看不到 B。
