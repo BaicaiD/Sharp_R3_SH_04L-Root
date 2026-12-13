@@ -873,3 +873,68 @@ pr_info("requeue gate: owner(tid=%d) blocked=%d waiter(tid=%d) blocked=%d\n", ..
 2. 找到一个不依赖 `futex_requeue()` 就能触发 `-EDEADLK` rollback 的形状
    —— 但 9.19 已证明该 rollback 只存在于 `rt_mutex_start_proxy_lock()`
    的 proxy 路径，而它是 `futex_requeue()` 独占的
+
+## 12. 重大更正：errno 35 是 EDEADLK，不是 EAGAIN
+
+第 9 节整节建立在一个错误的 errno 解读上，必须作废。
+
+| errno | 符号 | 含义 |
+|--:|---|---|
+| 11 | `EAGAIN` | 资源暂时不可用 |
+| **35** | **`EDEADLK`** | **检测到死锁** |
+
+我们一直看到的 `requeue_pi returned ret=-1 errno=35`，**是 `EDEADLK`** ——
+正是 LTP reproducer 断言要的那个值：
+
+```c
+TEST(futex_cmp_requeue_pi(&f_wait, &f_pi_target));
+if (TST_RET != -1 || TST_ERR != EDEADLK)
+        tst_brk(TBROK | TTERRNO, "did not return -EDEADLK");
+```
+
+### 12.1 正确的状态
+
+| 项 | 此前结论 | 实际 |
+|:--|:--|:--|
+| `-EDEADLK` 是否达成 | ❌ 说没拿到 | ✅ **已达成** |
+| `remove_waiter()` rollback 是否执行 | ❌ 说没执行 | ✅ **已执行** |
+| `waiter->pi_blocked_on` 是否悬空 | ❌ 说没成立 | ✅ **已悬空，UAF 成立** |
+| `futex_requeue` 路径 | ❌ 说走不通 | ✅ **走通了** |
+
+另外：`waiter requeue_pi returned errno=110` 是 `ETIMEDOUT`（waiter 等到超时返回），
+`pselect ... errno=14` 是 `EFAULT`（fake 地址无效，符合预期）。
+这三个 errno 全部被正确解释过一次之后，整条链路是通的。
+
+### 12.2 链条的真实进度
+
+```
+waiter 持 f_pi_chain            ✅
+owner 持 f_pi_target 阻塞 chain  ✅  （/proc 状态门控确认 blocked=1/1）
+waiter 阻塞在 f_wait             ✅
+CMP_REQUEUE_PI → -EDEADLK        ✅  （errno=35）
+  └─ remove_waiter rollback      ✅
+      └─ pi_blocked_on 悬空      ✅  UAF 成立
+waiter 超时返回，栈可复用         ✅
+pselect / sendmsg 覆盖 rt_waiter ✅  （shift 修复后字段就位：ex2=fake_task ex3=fake_lock）
+sched_setattr(waiter) → 链       ✅  ret=0
+rb_erase → *(selinux_enforcing)  ⬜  ← 只剩这一步
+```
+
+### 12.3 载体线程确认
+
+`fops.c:305` 在 `do_pselect_fake_lock_route()` 里调用 `sendmsg_carrier_once()`，
+而该函数由 **`waiter_thread`** 调用（`main.c:189`），所以载体确实运行在
+waiter 自己的线程上，`T` 也是它自己的栈基址。线程是对的。
+
+### 12.4 下一步（只剩写原语落点）
+
+1. 先确认 `*(target - 8) != node` —— `rb_erase` 的 `__rb_change_child`
+   只有在 `parent->rb_left != old` 时才会走 `*(target) = NULL` 那条路。
+   若恰好相等，写的会是 `*(target-8)`。
+2. `selinux_state.enforcing` 的 offset 需要再核一次：
+   `CONFIG_SECURITY_SELINUX_DISABLE=n` + `DEVELOP=y` 时它是结构体第 0 个
+   字段，但 4.14 的 `struct selinux_state` 在 QC 树上可能有额外字段。
+   最快的验证是拿 `SELINUX_ENFORCING` 的运行时地址去对 `/sys/fs/selinux/enforce`
+   的行为，而不是只看符号偏移。
+3. 备选：改走 mode 4（`ashmem_fops` 重定向，上游主路径），
+   拿到任意读写后再改 cred，不依赖"单次清零"这个形状。
