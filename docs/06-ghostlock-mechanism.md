@@ -232,3 +232,41 @@ T-0x148   waiter->deadline               ← name[0x20]
 - [VulDB 条目](https://vuldb.com/cve/CVE-2026-43499)
 - [EGI SVG 2026-31 / GhostLock](https://advisories.egi.eu/Advisory-EGI-SVG-2026-31)
 - [Alpine 安全追踪](https://security.alpinelinux.org/vuln/CVE-2026-43499)
+
+---
+
+## 9. 探针实测记录（2026-12-14）
+
+骨架 `exploit/src/core/ghostlock_uaf.c`，入口 `./ghostlock --uaf-probe`。
+
+### 9.1 已确认
+
+```
+B tid=3620 state=S  3618 3618 3616 0 -1 ...
+values: plain=0 pi2=3621 pi3=-2147480028
+```
+
+- **B 确实阻塞在 `FUTEX_WAIT_REQUEUE_PI`**（`state=S`）
+- **A 确实拿到了 `pi2`**（`pi2=3621` = A 的 tid）
+- **A 阻塞在 `pi3` 后，`pi3` 带上了 `FUTEX_WAITERS`（`0x80000000`）**，
+  说明 `pi3` 上确实有 PI 等待者
+
+死锁三角（B 持 pi3 / A 持 pi2 并等 pi3 / B 等 pi2）已经搭起来了。
+
+### 9.2 还没过去的两点
+
+| 现象 | 判断 |
+|:--|:--|
+| `CMP_REQUEUE_PI -> -1 errno=35`（EAGAIN） | `curval(0) == val3(0)` 是相等的，所以不是 line 97 的比较；出口在 `case -EAGAIN`，即 `lookup_pi_state()` 返回了 EAGAIN —— `*uaddr2(=3621)` 与内核记录的 `pi_state->owner` 没对上 |
+| `sched_setattr(B) -> -1 errno=22`（EINVAL） | 已修：`sched_policy` 写成了 `2`（SCHED_RR，要求 `sched_priority > 0`），应为 `3`（SCHED_BATCH） |
+
+### 9.3 待办
+
+1. **让 `lookup_pi_state()` 成功**：确认 `pi2` 的 `pi_state->owner->pid` 与 `*pi2` 的值一致。
+   最可能是 A 在阻塞到 `pi3` 之后 `pi2` 的状态发生了变化，应改为
+   **A 先锁 pi2 → B 锁 pi3 → A 阻塞 pi3 → B 等待 → D requeue** 的严格顺序，
+   并在 requeue 前回读 `*pi2`。
+2. `pi3` 的 owner tid 打印出来是 `0x24`(36)，与 B 的 tid（3620）不符，
+   需要确认 B 的 `LOCK_PI(pi3)` 写入的到底是不是 B 自己的 tid。
+3. `-EDEADLK` 一旦确认（`B returned -1 errno=35`），就可以接
+   `sendmsg` 覆盖 + `sched_setattr(B)`，即第 4 节的第 (3)(4) 步。
