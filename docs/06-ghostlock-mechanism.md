@@ -542,3 +542,55 @@ sched_setattr(B) -> 0 errno=0
 也就是说：**9.13 的 0 与之前的 EAGAIN 是两个不同的问题**，
 之前把 EAGAIN 当成唯一拦路虎是判断偏差。真正的第一个问题是
 requeue 根本看不到 B。
+
+### 9.15 第七轮：requeue 重试 18 次全为 0，B 的等待在 requeue 之前就结束了
+
+改成延后 300 ms + 最多 20 次（间隔 100 ms）重试：
+
+```
+[B] stack T=0xffffff801d583ec0 (g_kstack_T=0xffffff801d583ec0)
+[B] entering sendmsg carrier (will block)
+CMP_REQUEUE_PI try 0 -> 0 errno=0
+CMP_REQUEUE_PI try 1 -> 0 errno=0
+...（连续 18 次全为 0，从未出现 1）
+```
+
+**日志顺序是决定性的**：`[B] stack T=` 与 `[B] entering sendmsg carrier`
+出现在 `CMP_REQUEUE_PI try 0` **之前**。因为 `UF_LOG` 走 `stderr` 无缓冲，
+这个顺序是真实的 —— 说明 **B 的 `WAIT_REQUEUE_PI` 在主线程发 requeue
+之前就已经返回并进入载体了**，所以 requeue 时 `hb1` 是空的，
+`futex_top_waiter()` 返回 NULL，`futex_proxy_trylock_atomic()` 返回 0，
+`futex_requeue()` 也就返回 0（requeue 了 0 个）。
+
+再看 B 的返回码：
+
+```
+[B] WAIT_REQUEUE_PI returned -1 errno=110
+```
+
+`errno 110` = `ETIMEDOUT`。而这次 `UAF_TIMEOUT_MS=6000`，
+主线程只等了 300 ms 就发 requeue —— **时间线上对不上**：
+B 要么真的等了 6 s（那 requeue 时它应该还在队列里），
+要么它是被别的原因提前结束的，只是 `errno` 残留成了 110。
+
+### 9.16 这是一个必须先解决的问题
+
+在 B 真正稳定停留在 `hb1` 之前，requeue 永远返回 0，
+`rt_mutex_start_proxy_lock()` 永远不会被调用，`-EDEADLK` 永远不会出现。
+也就是说：**目前连"得到 -EDEADLK"这一步都还没到达**，
+之前讨论的 UAF、载体、写原语全部建立在这个尚未达成的前提之上。
+
+下一步必须先做**带时间戳的日志**：
+
+```c
+/* 在每个 UF_LOG 里带上 CLOCK_MONOTONIC 的毫秒值 */
+static long long now_ms(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+```
+
+只有把 B 进入 WAIT、A 阻塞 pi3、E 落位、requeue、B 返回这五个时刻
+按同一时钟排出来，才能判断 B 是不是真的提前退出了等待。
+
+在拿到这条时间线之前继续改代码都是在猜。
