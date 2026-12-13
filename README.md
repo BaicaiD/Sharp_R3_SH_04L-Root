@@ -130,12 +130,29 @@ $CC -O2 -w -Isrc/core -Isrc/devices \
 | 6 | 双方阻塞确认 | 轮询 `/proc/self/task/<tid>/stat` 到 `S` | ✅ |
 | 7 | `-EDEADLK` | `FUTEX_CMP_REQUEUE_PI` → `ret=-1 errno=35` | ✅ |
 | 8 | 悬空指针 | `remove_waiter` 清错 `current`；`ret≠0` 跳过 `unqueue_me_pi` | ✅ |
-| 9 | 载体定位 | `rt_waiter = T-0x260`（反汇编 `sys_futex 0x70` + `do_futex 0x1F0`） | ✅ |
-| 10 | 栈覆盖 | `pselect` 的 `fd_set`，`PSELECT_SHIFT=-6` | ✅ `success=1` |
+| 9 | 载体定位 | `waiter = T-0x190`（`do_futex` 帧底 sp = `T-0x260`，`waiter = sp2+0xd0`） | ✅ |
+| 10 | 栈覆盖 | `pselect`(`nfds=320`) 只覆盖 `[T-0x210, T-0x198)`，与 waiter `[T-0x190,T-0x140)` 零重叠 | ⚠️ 调用链通，未命中 |
 | 11 | 链触发 | `sched_setattr(waiter_tid)` → `ret=0` | ✅ |
-| 12 | **`rb_erase` 写** | **未触发** | ❌ |
+| 12 | **`rb_erase` 写** | **未触发**（判定方法与实测见下方「复核结论」） | ❌ |
 
 **1~11 全部实测通过并记录在案，第 12 环是当前唯一的缺口。**
+
+### 复核结论（2026-12-14，真机 + 源码重建）
+
+> 完整证据：[`audit/AUDIT-GhostLock-SH04L.md`](audit/AUDIT-GhostLock-SH04L.md)、[`audit/README.md`](audit/README.md)
+
+| 结论 | 依据 |
+|:--|:--|
+| `waiter = T-0x190` 定案 | clang 9.0.8 / 10.0.6 + `kars_defconfig` 两份重建 + 808SH `kernel.elf`，三方一致 |
+| 悬空 `pi_blocked_on` 真实存在 | 真机对照：不画栈、只交替 nice 打 `sched_setattr` ⇒ 内核 panic |
+| `[550]` 不适用 `sched_setattr` 路径 | 反汇编：`orig_waiter=NULL` ⇒ `cbz x27` 跳过 `task_has_pi_waiters`/`task_top_pi_waiter` |
+| 固定 nice 的 `sched_setattr` 空转 | `__sched_setscheduler()` policy+nice 未变时直接 `return 0`，到不了 `rt_mutex_adjust_pi` |
+| `pselect` 够不到 waiter | 120 B 可控区 `[T-0x210,T-0x198)`，waiter 在 `[T-0x190,T-0x140)` |
+| `KernelSnitch` 只能泄 `current->mm` | `futex_hash(用户地址, mm)` 中唯一内核变量是 `mm` |
+| `futex_wake()` 不能唤醒待 requeue 的 waiter | 见到 `q->rt_waiter` 直接 `ret=-EINVAL` |
+| `waiter_compact` 应为 1 | 4.14 waiter 是 0x50：`task@0x30/lock@0x38/prio@0x40`，对应 `words_compact` |
+| `enforcing` 在 `selinux_state+1` | `struct selinux_state{bool disabled; bool enforcing;}` + `DEVELOP=y` |
+
 
 ### 关键常量（改代码时最容易踩的）
 
@@ -144,8 +161,8 @@ $CC -O2 -w -Isrc/core -Isrc/devices \
 | `SH04L_IMAGE_DELTA` | `-0x800` | 808SH 与 SH-04L 的符号差 |
 | `MM_STRUCT_SZ` | `0x380` | `ALIGN(0x370, L1_CACHE_BYTES=128)` |
 | KernelSnitch 窗口 | 256 GiB | `memstart` 随机化可达 250 GiB |
-| `rt_waiter` 偏移 | `T-0x260` | 反汇编算出，非 `T-0x190` |
-| `PSELECT_SHIFT` | `-6` | `lock` 在 word 7，`13-6=7` |
+| `rt_waiter` 偏移 | `T-0x190` | `do_futex` 帧底 sp = `T-0x260`，`waiter = sp2+0xd0` |
+| `PSELECT_SHIFT` | `-6` | 仅改 pselect 的 word 落点；pselect 够不到 waiter，见 `docs/03-pselect-cannot-reach-waiter.md` |
 | `rt_mutex_waiter` 布局 | `tree_entry 0x00 / pi_tree 0x18 / task 0x30 / lock 0x38 / prio 0x40` | |
 
 

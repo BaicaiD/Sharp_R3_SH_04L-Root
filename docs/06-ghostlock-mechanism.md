@@ -1127,7 +1127,9 @@ skb payload: write_pc=0xffffff8830ea1b01 right=0 left=0 zero=1 mode=7
 ### 14.2 这证明什么
 
 `success=1 step=0 errno=0` 意味着 `pselect` 返回 0、`fd_set` 完整拷贝进内核栈、
-没有任何 EFAULT。**载体层从此可以认为完全打通。**
+没有任何 EFAULT。**这只证明「pselect 调用链跑通」，不等于「命中了 waiter」** ——
+`nfds=320` 时 in/out/ex 只有 120 B（`T-0x210 … T-0x198`），而 waiter 在
+`T-0x190 … T-0x140`，两者**零重叠**（见 [03-pselect-cannot-reach-waiter.md](03-pselect-cannot-reach-waiter.md)）。
 
 而 `fake_lock` / `fake_task` / `fake_w0` 三个来自 KernelSnitch 的页对象，
 全部被精确填进了 `rt_waiter` 的对应字段。
@@ -1146,3 +1148,48 @@ skb payload: write_pc=0xffffff8830ea1b01 right=0 left=0 zero=1 mode=7
 `rb_erase` 的调用条件在 `rt_mutex_adjust_prio_chain()` 的 `[11]` 之后，
 涉及 `requeue` 取值、`task_has_pi_waiters`、分支选择 —— 这些在用户态
 无法观测。三行 `pr_err` 即可定死，但该设备的 boot 不可刷。
+
+---
+
+## 15. 几何复核（2026-12-14）：三处更正
+
+### 15.1 `T-0x260` 是 `do_futex` 的帧底 sp，不是 waiter
+
+```
+sys_futex   sub sp,#0x70   → sp  = T-0x70
+do_futex    sub sp,#0x1f0  → sp2 = T-0x260      ← 帧底
+            waiter = x29-0xc0 , x29 = sp2+0x190
+                   = T-0x260+0x190-0xc0 = T-0x190
+```
+
+| 构建 | `sys_futex` | `do_futex` | waiter 表达式 | 结果 |
+|---|---|---|---|---|
+| clang 9.0.8 + kars | 0x70 | 0x220 | `sp+0x100` | T-0x190 |
+| clang 10.0.6 + kars | 0x70 | 0x200 | `x29-0xc0` | T-0x190 |
+| 808SH ELF（10.0.7） | 0x70 | 0x1f0 | `x29-0xc0` | T-0x190 |
+
+⇒ 之前 README / commit 标题里「`rt_waiter 在 T-0x260`」是笔误，应为 **`T-0x190`**。
+
+### 15.2 `pselect` 载体结构性够不到 waiter
+
+见 [03-pselect-cannot-reach-waiter.md](03-pselect-cannot-reach-waiter.md)：
+`stack_fds` 栈路径要求 `6*size ≤ 256` ⇒ `size ≤ 40`（`nfds ≤ 320`），
+in/out/ex 共 120 B 落在 `[T-0x210, T-0x198)`；waiter 在 `[T-0x190, T-0x140)`，相差 8 字节。
+真正覆盖 waiter 的是 `sendmsg`（`address@T-0x168`、`iovstack@T-0x1e8`，窗口 `[T-0x1e8,T-0xe9]`）。
+
+### 15.3 `fops.c` 的 waiter word 表选错了内核版本
+
+`words[]`（非 compact）把 `task` 放 word 12、`lock` 放 word 13，那是 **6.x** 的
+`rt_mutex_waiter`（tree/pi_tree 各 0x28）。4.14 的 0x50 字节布局对应 `words_compact`
+（task=word6 / lock=word7 / prio=word8 / deadline=word9）。
+`devices/sh04l/offsets.h` 的 `waiter_compact` 已改为 **1**。
+
+### 15.4 两条与「写不出来」直接相关的实测
+
+- **固定 nice 的 `sched_setattr` 是空转**：`__sched_setscheduler()` 在 policy 与 nice 都没变时
+  直接 `return 0`，到不了 `if (pi) rt_mutex_adjust_pi(p)`（`kernel/sched/core.c:4442`）。
+  必须交替 nice 或改 policy。
+- **`[550]` 在 `sched_setattr` 路径不执行**：`rt_mutex_adjust_pi()` 传 `orig_waiter=NULL`，
+  链里 `cbz x27` 直接跳过 `task_has_pi_waiters` / `task_top_pi_waiter`。
+  ⇒ 「owner 必须是可控 `fake_task`」的前提不成立；第一个写点是
+  `[7] rt_mutex_dequeue → rb_erase_cached`（808SH ELF `0xffffff800813bb98`）。

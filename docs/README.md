@@ -4,6 +4,7 @@
 |---|---|:--:|
 | [01-kgsl-leak.md](01-kgsl-leak.md) | CVE-2022-25664 泄漏完整推导、跨 6 次开机的 slide 验证、`dma_fence` 实测布局 | ⭐⭐⭐ |
 | [02-integration.md](02-integration.md) | 接入 GhostLock 的过程、4 个 bug 的修法、写测试结果 | ⭐⭐ |
+| [03-pselect-cannot-reach-waiter.md](03-pselect-cannot-reach-waiter.md) | **pselect 载体为什么够不到 waiter**（窗口算术 + 与 sendmsg 对照） | ⭐⭐⭐ |
 | [03-full-handoff.md](03-full-handoff.md) | **31 节完整技术档案**：所有实验、所有排除的假设、最终结论 | ⭐⭐⭐⭐⭐ |
 | [04-next-steps.md](04-next-steps.md) | 后续路线、进度表、下次开工清单、风险评估 | ⭐⭐⭐⭐ |
 | [05-kernelsnitch-fix.md](05-kernelsnitch-fix.md) | **KernelSnitch 修复记录**：8 个 bug、256 GiB 窗口推导、`0x380` 步长 | ⭐⭐⭐⭐⭐ |
