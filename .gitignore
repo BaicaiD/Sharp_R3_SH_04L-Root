@@ -28,3 +28,15 @@ gh_token.txt
 .idea/
 *.swp
 .DS_Store
+
+# audit 大件 / 临时产物（不入库）
+audit/kernel.elf
+audit/syms.txt
+audit/__pycache__/
+audit/probe/gcp*
+audit/probe/ghost_chain_probe2
+audit/probe/ghost_req_probe
+audit/probe/waketest
+audit/probe/gl04_head
+audit/scan*.txt
+audit/debug_out.txt
