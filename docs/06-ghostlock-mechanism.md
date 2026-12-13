@@ -1,0 +1,234 @@
+# GhostLock 真实机制（CVE-2026-43499）
+
+> 本文推翻 [05-kernelsnitch-fix.md](05-kernelsnitch-fix.md) 第 7 节的结论。
+> 那一节的三堵墙之所以成立，是因为**对漏洞机制的假设错了**，不是手法不对。
+
+---
+
+## 1. CVE 的真名
+
+CVE-2026-43499 的官方标题：
+
+> **rtmutex: Use `waiter::task` instead of `current` in `remove_waiter()`**
+
+漏洞描述（Greg KH 的 linux-cve-announce 公告）：
+
+> `remove_waiter()` is used by the slowlock paths, but it is also used for
+> **proxy-lock rollback in `rt_mutex_start_proxy_lock()` when invoked from
+> `futex_requeue()`**. That results in several problems:
+>
+> 1. the rbtree dequeue happens **without `waiter::task::pi_lock` being held**
+> 2. the waiter task's **`pi_blocked_on` state is not cleared**, which leaves a
+>    **dangling pointer primed for UAF**
+
+关键就是第 2 条。它说明 `pi_blocked_on` 会**被故意留成悬空指针** ——
+而我们此前的整个模型都建立在"`pi_blocked_on` 会被正确清空"之上，
+所以把"它非空"当成了需要伪造 futex 阻塞才能达成的条件。
+
+---
+
+## 2. 代码
+
+`kernel/locking/rtmutex.c`：
+
+```c
+int rt_mutex_start_proxy_lock(struct rt_mutex *lock,
+                              struct rt_mutex_waiter *waiter,
+                              struct task_struct *task)
+{
+    int ret;
+
+    raw_spin_lock_irq(&lock->wait_lock);
+    ret = __rt_mutex_start_proxy_lock(lock, waiter, task);
+    if (unlikely(ret))
+        remove_waiter(lock, waiter);          /* ← rollback */
+    raw_spin_unlock_irq(&lock->wait_lock);
+
+    return ret;
+}
+
+static void remove_waiter(struct rt_mutex *lock,
+                          struct rt_mutex_waiter *waiter)
+{
+    bool is_top_waiter = (waiter == rt_mutex_top_waiter(lock));
+    struct task_struct *owner = rt_mutex_owner(lock);
+    struct rt_mutex *next_lock;
+
+    lockdep_assert_held(&lock->wait_lock);
+
+    raw_spin_lock(&current->pi_lock);         /* ← current，不是 waiter->task */
+    rt_mutex_dequeue(lock, waiter);
+    current->pi_blocked_on = NULL;            /* ← 清的是 current 的字段 */
+    raw_spin_unlock(&current->pi_lock);
+    ...
+}
+```
+
+而 `__rt_mutex_start_proxy_lock()` 在 enqueue 之后是这样收尾的：
+
+```c
+    rt_mutex_enqueue(lock, waiter);
+    task->pi_blocked_on = waiter;             /* ← 悬空指针在这里被建立 */
+    raw_spin_unlock_irq(&task->pi_lock);
+
+    if (!waiter->prio && !dl_prio(waiter->prio))
+        ret = rt_mutex_adjust_prio_chain(task, RT_MUTEX_FULL_CHAINWALK,
+                                         NULL, lock, waiter, task);
+    return ret;                                /* ← -EDEADLK 时进入 rollback */
+```
+
+所以当链返回 `-EDEADLK`：
+
+| 字段 | 结果 |
+|:--|:--|
+| `current->pi_blocked_on` | 被清成 NULL（本来就该清 `current`，如果 `current == task` 则无害） |
+| `task->pi_blocked_on` | **仍然指向 `waiter`**，而 `waiter` 是调用者栈上的临时变量 |
+
+`task` 是 `futex_requeue()` 要 requeue 的那个等待者，`current` 是发起
+`FUTEX_CMP_REQUEUE_PI` 的线程。**两者不是同一个 task 时，清错对象。**
+
+---
+
+## 3. 为什么这拆掉了墙①
+
+05 §7 的墙①是：
+
+> `p->pi_blocked_on == NULL` —— `consumer` 打的 `waiter_tid` 阻塞在 sendmsg
+> 而不是 futex，`rt_mutex_adjust_pi()` 第一行就 `return`。
+
+有了 UAF，`pi_blocked_on` **不需要来自活的 futex 阻塞**：
+
+- 它指向的 `waiter` 在**发起 requeue 的那个线程的栈上**（`futex_requeue()` 的局部变量）
+- `futex_requeue()` 一旦返回，这块栈就空出来了
+- 而 `sendmsg` 的 `msg_name` / `iovstack` 正好落在这块区域
+
+于是"能控栈"和"有 `pi_blocked_on`"这两个此前互斥的条件**可以同时成立**。
+
+---
+
+## 4. 攻击链
+
+```
+线程 A                                       线程 B
+  │
+  ├─(1) FUTEX_CMP_REQUEUE_PI
+  │      uaddr1 = 普通 futex（B 正在上面 FUTEX_WAIT）
+  │      uaddr2 = PI futex
+  │      val    = 1
+  │
+  │    futex_requeue()
+  │      └─ rt_mutex_start_proxy_lock(uaddr2.pi_mutex, &rt_waiter, B)
+  │           ├─ rt_mutex_enqueue(lock, &rt_waiter)
+  │           ├─ B->pi_blocked_on = &rt_waiter     ← 指向 A 的栈
+  │           └─ rt_mutex_adjust_prio_chain(...) → -EDEADLK
+  │      └─ remove_waiter(lock, &rt_waiter)
+  │           └─ A->pi_blocked_on = NULL           ← 清错对象
+  │                                                （B->pi_blocked_on 仍悬空）
+  │
+  ├─(2) futex_requeue() 返回 → rt_waiter 所在的栈位置变成"死区"
+  │
+  ├─(3) sendmsg(...)  ← 同线程 A
+  │      msg_name  → T-0x168 ..  覆盖 waiter->task / lock / prio / deadline
+  │      iovstack  → T-0x1e8 ..  覆盖 waiter->tree_entry / pi_tree
+  │      写进去：lock = fake_lock（页内）、pi_tree = 写形状
+  │
+  └─(4) sched_setattr(B, …)
+         └─ rt_mutex_adjust_pi(B)
+              waiter = B->pi_blocked_on   ← 我们的假 waiter
+              lock   = waiter->lock       ← fake_lock（页内，可控）
+              owner  = fake_task
+              └─ [550] 通过 → [11] rb_erase → 任意地址写
+```
+
+第 (4) 步的 `[550]` 与 `[11]` 正是 05 §5 里已经调好的那套布局：
+`fake_task.pi_waiters.rb_leftmost = fake_w0 + 0x18`、
+`lock->waiters.rb_leftmost = fake_w0`、`owner = fake_task | 1`。
+
+---
+
+## 5. 已有组件对照
+
+| 组件 | 状态 | 位置 |
+|:--|:--:|:--|
+| `mm` / `slab_base` 泄漏 | ✅ | `kernelsnitch.h`（05 修复） |
+| 页内 `fake_lock` / `fake_task` / `fake_w0` | ✅ | `util.c` `prepare_skb_payload()` |
+| `T`（栈基址） | ✅ | `kstack.c`，`T = sp` |
+| `sendmsg` 覆盖 `waiter->task` / `lock` | ✅ | `sendmsg_carrier.c` `SMC_OFF_TASK/LOCK` |
+| `sendmsg` 覆盖 `pi_tree` | ✅ | `iov[7].iov_base = (target-8)\|1` |
+| `sched_setattr` 触发 | ✅ | `consumer_thread()` |
+| **`FUTEX_CMP_REQUEUE_PI` 制造 UAF** | ⬜ | **唯一缺的一步** |
+
+唯一要新写的就是第 (1) 步，其余全部现成。
+
+---
+
+## 6. 实现要点
+
+### 6.1 `-EDEADLK` 怎么来
+
+`rt_mutex_adjust_prio_chain()` 返回 `-EDEADLK` 的出口是：
+
+```c
+if (lock == orig_lock || rt_mutex_owner(lock) == top_task) {
+    ret = -EDEADLK;
+    goto out_unlock_pi;
+}
+```
+
+`orig_lock` 传的是 NULL，所以实际能触发的是 `rt_mutex_owner(lock) == top_task`
+——即链走过来发现**被 requeue 的那个 task 自己就是某个锁的持有者**。
+
+构造方式：让 B 先持有一个 PI futex（`FUTEX_LOCK_PI` 成功），再让 requeue 的
+链走到那个锁上。这也是 `futex_requeue()` 里 `check` 分支保护的场景，需要绕开
+它自己对 `owner == p` 的预检。
+
+### 6.2 栈位置要对齐
+
+`rt_waiter` 在 `futex_requeue()` 栈帧里的偏移**必须等于** `sendmsg` 能覆盖的
+位置，否则第 (3) 步打不到。
+
+已知：
+
+```
+T-0x190   waiter->tree_entry.rb_node     ← iov[5].iov_len
+T-0x188   waiter->tree_entry.rb_right    ← iov[6].iov_base
+T-0x180   waiter->tree_entry.rb_left     ← iov[6].iov_len
+T-0x178   waiter->pi_tree.__rb_parent_color ← iov[7].iov_base
+T-0x170   waiter->pi_tree.rb_right       ← iov[7].iov_len
+T-0x168   waiter->pi_tree.rb_left        ← name[0]
+T-0x160   waiter->task                   ← name[8]
+T-0x158   waiter->lock                   ← name[0x10]
+T-0x150   waiter->prio                   ← name[0x18]
+T-0x148   waiter->deadline               ← name[0x20]
+```
+
+这张表是 `do_futex` 反汇编得的（05 §1）。**`futex_requeue()` 的帧深度与
+`do_futex` 相同**（都是 `do_futex` 直接分发），所以偏移应当一致 —— 但上机后
+必须先用 `--kstack-dump` 复核一次。
+
+### 6.3 `namelen` 仍然是 32
+
+`name[0x28]`（`T-0x140`）起是 `___sys_sendmsg` 自己的 `msg_sys` / iovec 记账区，
+`namelen=96` 会让 `calls` 从 1 掉到 0（05 §7 已实测）。要覆盖的字段到
+`name[0x20]` 为止，32 刚好。
+
+---
+
+## 7. 下一步清单
+
+1. 写一个独立的 `fixture`：A 线程 `FUTEX_CMP_REQUEUE_PI` + B 线程
+   `FUTEX_WAIT`，先只确认能让 `rt_mutex_start_proxy_lock` 返回负数
+   （用 `dmesg` 不可读，改为观察 B 的 `sched_setattr` 是否不再 early-return）
+2. 复核 `futex_requeue()` 帧内 `rt_waiter` 的偏移
+3. 把 (1)(3)(4) 串起来，先用 `STACK_ZERO_WRITE` 打 `.bss` padding 空靶
+   验证写原语，再指向 `selinux_enforcing`
+4. 收尾：`cred = init_cred`、`su` daemon
+
+---
+
+## 8. 参考
+
+- [CVE-2026-43499 公告（Greg KH）](https://lore.kernel.org/linux-cve-announce/2026052158-CVE-2026-43499-1294@gregkh/t.atom)
+- [VulDB 条目](https://vuldb.com/cve/CVE-2026-43499)
+- [EGI SVG 2026-31 / GhostLock](https://advisories.egi.eu/Advisory-EGI-SVG-2026-31)
+- [Alpine 安全追踪](https://security.alpinelinux.org/vuln/CVE-2026-43499)

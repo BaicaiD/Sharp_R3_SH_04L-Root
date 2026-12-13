@@ -27,10 +27,14 @@
 > [!WARNING]
 > **当前状态：未打通。**
 > KASLR 泄漏、符号表、栈几何、`sendmsg` 栈载体**全部验证可用**。
-> 页获取障碍已解决：KernelSnitch 从「命中率 2.3%」修到「3/3 成功、`attempt=1`」。
-> 记录见 [docs/05-kernelsnitch-fix.md](docs/05-kernelsnitch-fix.md)。
-> 写原语的剩余障碍是 `rtmutex.c` 的三堵墙（见 05 第 7 节），已确认
-> `sched_setattr` 路线走不通，下一步转 `msg_msg`。
+> 页获取障碍已解决：KernelSnitch 从「命中率 2.3%」修到「3/3 成功、`attempt=1`」，
+> 见 [docs/05-kernelsnitch-fix.md](docs/05-kernelsnitch-fix.md)。
+>
+> 写原语的"三堵墙"已被推翻：CVE-2026-43499 的真名是
+> **`rtmutex: Use waiter::task instead of current in remove_waiter()`**，
+> `pi_blocked_on` 会被**故意留成悬空指针**（UAF），正好指向发起
+> `futex_requeue()` 那个线程的栈 —— 而那块栈正是 `sendmsg` 能覆盖的位置。
+> 见 [docs/06-ghostlock-mechanism.md](docs/06-ghostlock-mechanism.md)。
 
 ---
 
@@ -42,8 +46,8 @@
 | 🧨 **入口 A** | CVE-2022-25664（kgsl fence 泄漏）→ **KASLR bypass** |
 | 🧨 **入口 B** | CVE-2026-43499（futex PI `rt_mutex_waiter` UAF）→ 写原语 |
 | 🏁 **写原语** | `rb_erase` 把受控值写入任意内核地址 |
-| 🚧 **卡点** | `rb_erase` 的触发路径：`sched_setattr` 下 `p->pi_blocked_on == NULL` |
-| 🔑 **最新结论** | 页已拿到（KernelSnitch 修复）；写原语需换 `msg_msg` 路线 |
+| 🚧 **卡点** | 只差一步：`FUTEX_CMP_REQUEUE_PI` 制造 `pi_blocked_on` 悬空 UAF |
+| 🔑 **最新结论** | 漏洞真名是 `remove_waiter()` 用错 `current`；`pi_blocked_on` 会留下悬空指针，与 `sendmsg` 栈覆盖天然契合 |
 
 ---
 

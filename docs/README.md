@@ -6,7 +6,8 @@
 | [02-integration.md](02-integration.md) | 接入 GhostLock 的过程、4 个 bug 的修法、写测试结果 | ⭐⭐ |
 | [03-full-handoff.md](03-full-handoff.md) | **31 节完整技术档案**：所有实验、所有排除的假设、最终结论 | ⭐⭐⭐⭐⭐ |
 | [04-next-steps.md](04-next-steps.md) | 后续路线、进度表、下次开工清单、风险评估 | ⭐⭐⭐⭐ |
-| [05-kernelsnitch-fix.md](05-kernelsnitch-fix.md) | **KernelSnitch 修复记录**：8 个 bug、256 GiB 窗口推导、`0x380` 步长、写原语三堵墙 | ⭐⭐⭐⭐⭐ |
+| [05-kernelsnitch-fix.md](05-kernelsnitch-fix.md) | **KernelSnitch 修复记录**：8 个 bug、256 GiB 窗口推导、`0x380` 步长 | ⭐⭐⭐⭐⭐ |
+| [06-ghostlock-mechanism.md](06-ghostlock-mechanism.md) | **CVE-2026-43499 真实机制**：`remove_waiter()` 用错 `current`、`pi_blocked_on` 悬空 UAF、四步攻击链 | ⭐⭐⭐⭐⭐ |
 
 ## 阅读顺序
 
@@ -14,4 +15,5 @@
 2. 想知道「为什么卡住」→ [03-full-handoff.md](03-full-handoff.md) 第 25~31 节
 3. 想继续做 → [04-next-steps.md](04-next-steps.md)
 4. 想复现泄漏 → [01-kgsl-leak.md](01-kgsl-leak.md)
-5. 想知道 KernelSnitch 怎么修好的、写原语为什么卡住 → [05-kernelsnitch-fix.md](05-kernelsnitch-fix.md)
+5. 想知道 KernelSnitch 怎么修好的 → [05-kernelsnitch-fix.md](05-kernelsnitch-fix.md)
+6. 想知道漏洞本身的机制、下一步怎么打 → [06-ghostlock-mechanism.md](06-ghostlock-mechanism.md)
