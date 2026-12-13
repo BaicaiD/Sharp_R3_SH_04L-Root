@@ -27,8 +27,10 @@
 > [!WARNING]
 > **当前状态：未打通。**
 > KASLR 泄漏、符号表、栈几何、`sendmsg` 栈载体**全部验证可用**。
-> 写原语卡在「拿不到内容可控的内核页」——这是一个**结构性障碍**，不是参数问题。
-> 详见 [docs/03-full-handoff.md](docs/03-full-handoff.md) 第 28~31 节。
+> 页获取障碍已解决：KernelSnitch 从「命中率 2.3%」修到「3/3 成功、`attempt=1`」。
+> 记录见 [docs/05-kernelsnitch-fix.md](docs/05-kernelsnitch-fix.md)。
+> 写原语的剩余障碍是 `rtmutex.c` 的三堵墙（见 05 第 7 节），已确认
+> `sched_setattr` 路线走不通，下一步转 `msg_msg`。
 
 ---
 
@@ -40,8 +42,8 @@
 | 🧨 **入口 A** | CVE-2022-25664（kgsl fence 泄漏）→ **KASLR bypass** |
 | 🧨 **入口 B** | CVE-2026-43499（futex PI `rt_mutex_waiter` UAF）→ 写原语 |
 | 🏁 **写原语** | `rb_erase` 把受控值写入任意内核地址 |
-| 🚧 **卡点** | `rt_mutex_adjust_prio_chain` 需要 `owner` 是**完全可控的 fake_task** |
-| 🔑 **最新结论** | 需要「内容可控 + 地址已知」的内核页；三条获取途径全部失败 |
+| 🚧 **卡点** | `rb_erase` 的触发路径：`sched_setattr` 下 `p->pi_blocked_on == NULL` |
+| 🔑 **最新结论** | 页已拿到（KernelSnitch 修复）；写原语需换 `msg_msg` 路线 |
 
 ---
 
@@ -50,8 +52,8 @@
 ```
 数据准备   ▰▰▰▰▰▰▰▰▰▰ 100%  符号表 / slide / 栈几何 / 结构体偏移
 栈载体     ▰▰▰▰▰▰▰▰▰▰ 100%  sendmsg 不崩，consumer 触发成功
-页内载体   ▰▰▰▰▰▰▰▰▰▱  90%  代码已就绪，只差拿到页
-写原语     ░░░░░░░░░░   0%  被「拿页」阻塞
+页内载体   ▰▰▰▰▰▰▰▰▰▰ 100%  KernelSnitch 修复后 attempt=1 稳定拿到页
+写原语     ░░░░░░░░░░   0%  需换触发路径（msg_msg）
 提权       ░░░░░░░░░░   0%
 ```
 
@@ -63,7 +65,8 @@
 | 内核栈几何 | ✅ | `T == sp`，`address=T-0x168`，`waiter=T-0x190` |
 | `sendmsg` 栈写 | ✅ | 完整执行不崩 |
 | futex 触发 | ✅ | `sched_setattr ret=0` |
-| 页内 fake_task | 🚧 | 代码就绪，缺页 |
+| 页内 fake_task | ✅ | `prepare_kernel_page ok attempt=1` |
+| `mm_struct` 泄漏 | ✅ | 3/3 成功，`order=3 stride=0x380` |
 | `rb_erase` 写原语 | ⬜ | — |
 | SELinux → 0 | ⬜ | — |
 | cred 提权 | ⬜ | — |
@@ -81,9 +84,11 @@ flowchart TD
     E["CVE-2026-43499<br/>futex PI UAF"] --> F["WAIT_REQUEUE_PI<br/>栈上留下 rt_mutex_waiter"]
     F --> G["sendmsg address[] 覆盖<br/>waiter->task / lock / prio"]
     G --> H["sched_setattr 触发<br/>rt_mutex_adjust_prio_chain"]
-    H --> I{"owner 的 pi_waiters<br/>是否可控？"}
-    I -->|否| J["[550] 早退<br/>写不出来"]
-    I -->|是| K["[11] rb_erase<br/>任意地址写"]
+    H --> I{"p->pi_blocked_on<br/>是否非空？"}
+    I -->|否| J["链未启动<br/>ret=0 但无写"]
+    I -->|是| N{"requeue 是否保持 true？"}
+    N -->|否| J
+    N -->|是| K["[11] rb_erase<br/>任意地址写"]
     K --> L["selinux_enforcing = 0"]
     L --> M["cred = init_cred"]
     
@@ -98,7 +103,7 @@ flowchart TD
 | CVE | 作用 | 状态 |
 |---|---|---|
 | **CVE-2022-25664** | 只读泄漏，给 KASLR slide | ✅ 完全可用 |
-| **CVE-2026-43499** | futex PI UAF，给任意写 | 🚧 卡在 owner |
+| **CVE-2026-43499** | futex PI UAF，给任意写 | 🚧 卡在触发路径 |
 
 ---
 

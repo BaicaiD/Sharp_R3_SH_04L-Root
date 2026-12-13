@@ -18,7 +18,7 @@
 set -u
 
 REPO_NAME="Sharp_R3_SH_04L提权方案"
-TOKEN_FILE="/d/Google/Sharp/.gh_token"
+TOKEN_FILE="/d/Google/Sharp/gh_token.txt"
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if [ ! -f "$TOKEN_FILE" ]; then
