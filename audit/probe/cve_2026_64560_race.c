@@ -52,20 +52,23 @@ static int helper_body(unsigned long handle, int delay_us, const char *tag) {
     struct itimerspec probe;
     memset(&probe, 0, sizeof(probe));
 
-    fprintf(stderr, "[64560][%s] enter handle=%lu delay=%dus gettime=%d sweep=%d\n",
-            tag, handle, delay_us, env_on("GETTIME", 1), env_on("SWEEP", 0));
+    fprintf(stderr, "[64560][%s] enter handle=%lu delay=%dus handle_ops=%d\n",
+            tag, handle, delay_us, env_on("HANDLE_OPS", 0));
     if (delay_us > 0) { usleep((useconds_t)delay_us); fprintf(stderr, "[64560][%s] slept\n", tag); }
 
-    if (env_on("GETTIME", 1) && handle > 0x1000) {
+    if (env_on("HANDLE_OPS", 0) && env_on("GETTIME", 1) && handle > 0x1000) {
         errno = 0;
         int got = timer_gettime((timer_t)handle, &probe);
         fprintf(stderr, "[64560][%s] gettime=%d errno=%d (it_value=%ld.%09ld)\n",
                 tag, got, errno, (long)probe.it_value.tv_sec, (long)probe.it_value.tv_nsec);
     }
 
-    errno = 0;
-    int del = timer_delete((timer_t)handle);
-    fprintf(stderr, "[64560][%s] delete=%d errno=%d\n", tag, del, errno);
+    int del = 0;
+    if (env_on("HANDLE_OPS", 0)) {
+        errno = 0;
+        del = timer_delete((timer_t)handle);
+        fprintf(stderr, "[64560][%s] delete=%d errno=%d\n", tag, del, errno);
+    }
 
     if (del != 0 && env_on("SWEEP", 0)) {
         unsigned long base = handle >> 1;
