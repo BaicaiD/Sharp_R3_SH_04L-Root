@@ -219,7 +219,7 @@ CVE-2023-20938 有补丁、node 生命周期有 kref、buffer 释放路径跑通
 | kgsl 命令提交面 | ✅ `DRAWCTXT_CREATE(flags=0x12)` + `GPU_COMMAND` |
 | binder 事务环路 | ✅ looper / 事务 / 对象 / buffer 释放 / 读回复 |
 
-**缺的仍然是"一个能踩的洞"**：không phải shot——已知候选在这台机器上都已修补，
+**缺的仍然是"一个能踩的洞"**：已知候选在这台机器上都已修补，
 而且这个源码包还含 CAF 提前合入（`binder_get_node_refs_for_txn` 就是 2023 的东西），
 所以"源码有洞"不等于"设备有洞"，只能真机验证。
 
