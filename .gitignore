@@ -44,3 +44,5 @@ audit/debug_out.txt
 audit/probe/gp*
 
 audit/probe/cve_64560
+
+audit/probe/cve_64560_spray
