@@ -231,6 +231,16 @@ static void *waiter_thread(void *arg) {
         atomic_store(&g_self_prio, prio+100);} } } fclose(f2);} }
   carrier_sendmsg();
   atomic_store(&painted, 1);
+  if (getenv("UNLOCK_NOW")) {
+    /* 立刻 unlock：不等 stop_spin，避免栈被别的 syscall 覆盖。
+     * 这一路是 rt_mutex_slowunlock -> rt_mutex_dequeue -> rb_erase_cached，
+     * 即 GhostLock 的原始写原语通道。 */
+    errno = 0;
+    long ur = futex_op(&f_pi_chain, FUTEX_UNLOCK_PI, 0, NULL, NULL, 0);
+    fprintf(stderr, "[probe] UNLOCK_NOW ret=%ld errno=%d\n", ur, errno);
+    atomic_store(&call_done, 1);   /* 让 main 不用等 2s */
+    atomic_store(&call_ret, (int)ur);
+  }
 
   /* 纯用户态自旋，保证栈内容不被后续 syscall 覆盖 */
   while (!atomic_load(&stop_spin)) __asm__ volatile("yield" ::: "memory");

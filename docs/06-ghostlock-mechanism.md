@@ -1335,3 +1335,42 @@ GhostLock 的原始通道是 `[7] rt_mutex_dequeue → rb_erase_cached`，触发
 2. 用 `ONLY_PRIO` 只改 `prio`，`tree_entry`/`pi_tree_entry` 保留原值，
    让 `rb_erase_cached` 用一个"合法节点 + 我们控制的 prio"去走；
 3. 判据改成"unlock 返回后进程还能正常 syscall"。
+
+## 19. 关键判定：stale waiter 不在 PI 树里，卡的是"伪 lock 自旋"（2026-12-14 晚）
+
+按 §18 的结论改到 unlock 通道（`UNLOCK_NOW`：画完立刻 `FUTEX_UNLOCK_PI`），
+监测全程开着。三组真机数据：
+
+| 组 | 画法 | unlock 返回 | 设备 |
+|---|---|---|---|
+| A | 不画（对照） | `ret=0` | 存活 |
+| B | `ONLY_PRIO` + `prio=139` | `ret=0` | 存活 |
+| C | **整窗铺满**（踩 `tree_entry`/`pi_tree_entry`） | `ret=0` | 存活 |
+
+C 组是最有信息量的：如果把 `tree_entry`/`pi_tree_entry` 全踩坏后 unlock 依然
+`ret=0` 且不崩，那就说明 **`rb_erase_cached` 根本没有访问那个 stale waiter** ——
+回滚路径已经把它从 `f_pi_chain` 的 PI 树上摘干净了。
+
+于是本机 GhostLock 的真实状态是：
+
+- ✅ 悬空 **`pi_blocked_on`** 确实存在（触发后对同一 tid 的 `sched_setattr` 永不返回，
+  而触发前 `PRE` 正常返回 0）；
+- ❌ 悬空 **树节点** 不存在（unlock 通道干净）；
+- ⚠️ 那条 `pi_blocked_on` 会把 `rt_mutex_adjust_prio_chain()` 带进
+  `lock = waiter->lock` → `try_lock(&lock->wait_lock)`，而 `waiter->lock`
+  是被我们（`ONLY_PRIO` 会清零 `name` 区）或残留值填充的**伪指针**，
+  于是内核在某个伪 spinlock 上自旋，并**一直持有 `task->pi_lock`**
+  ⇒ 后续任何 `sched_setattr` 都卡在拿 `pi_lock` 那一步（`call_returned=0`），
+  这就是"连对照也不返回"的根因。
+
+### 缺的东西明确了
+
+要把这条链变成可控原语，必须给 `waiter->lock` 一个**真实合法的 `struct rt_mutex *`**。
+PI futex 的 `rt_mutex` 在 4.14 里嵌在 `struct futex_pi_state`（kmalloc 对象）中，
+所以真正卡住的是同一件事：**缺一个内核堆地址泄漏**（`CONFIRMED-DATA.md` §9 早就写了
+"任意读 / 已知地址可控对象"是瓶颈）。
+
+一旦拿到 pi_state（或任意 `rt_mutex`）的地址：
+`waiter->lock = <真实 rt_mutex>` → `try_lock` 成功 → 走
+`requeue_lock_waiter()` → `rt_mutex_dequeue/rt_mutex_enqueue` 用**我们控制的
+`tree_entry`/`pi_tree_entry`/`prio`** 操作 rb 树 ⇒ 才是可写的原语。
