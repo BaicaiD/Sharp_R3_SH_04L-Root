@@ -1,0 +1,96 @@
+# 08 —— SH-04L kgsl 攻击面实测（shell / uid 2000 / SPL 2021-05-01）
+
+> 探针：[`audit/probe/kgsl_surface.c`](../audit/probe/kgsl_surface.c)
+> 环境：`4.14.190-perf #5 Mon Apr 26 2021`，`clang 10.0.7`，Enforcing，
+> `ro.build.version.security_patch=2021-05-01`，`/dev/kgsl-3d0` 为 `system:system 0666`。
+
+## 1. 为什么要先量这道门
+
+SPL 是 2021-05-01，所以 **2021-06 之后**的所有补丁都不在设备上（这解释了为什么
+CVE-2022-25664 的 kgsl `dma_fence` 泄漏在真机上可用）。但"漏洞存在"不等于
+"shell 进得去"：kgsl 有大量 ioctl 入口，SELinux/设备状态会在很早的位置就把请求挡掉。
+不先量清楚，后面选 CVE 就是盲选。
+
+## 2. ioctl 覆盖表（真机，uid=2000）
+
+| ioctl | nr | 结果 | 备注 |
+|---|---|---|---|
+| `GETPROPERTY` | 0x02 | `-EINVAL` | 探测用的 `type` 取值不对，不影响后续 |
+| `DRAWCTXT_CREATE` | 0x13 | **ok**（`flags=0x12`）→ `ctxt_id=0xc` | 见 §3 |
+| `GPUOBJ_ALLOC` | 0x45 | **ok** → `id=2`，`mmapsize=0x1000` | 拿到 `kgsl_mem_entry` |
+| `GPUOBJ_INFO` | 0x47 | **ok** → `gpuaddr=0x500030000` | 可回读 GPU VA |
+| `GPU_COMMAND` | 0x4A | **ok**（`numcmds=0`） | 命令提交放行 |
+| `SPARSE_PHYS_ALLOC` | 0x50 | `-ENOTSUPP`(524) | 见 §4 |
+| `SPARSE_VIRT_ALLOC` | 0x52 | `-ENOTSUPP`(524) | 同上 |
+| `GPUOBJ_FREE` | 0x46 | ok | |
+| `DRAWCTXT_DESTROY` | 0x14 | ok | |
+
+打开设备本身没有任何 SELinux 拒绝，说明 shell 域对 `gpu_device` 是放行的。
+
+## 3. `DRAWCTXT_CREATE` 为什么一开始 `EINVAL`
+
+`drivers/gpu/msm/adreno_drawctxt.c`：
+
+```c
+	/* We no longer support legacy context switching */
+	if ((local & KGSL_CONTEXT_PREAMBLE) == 0 ||
+		(local & KGSL_CONTEXT_NO_GMEM_ALLOC) == 0) {
+		KGSL_DEV_ERR_ONCE(device, "legacy context switch not supported\n");
+		return ERR_PTR(-EINVAL);
+	}
+```
+
+`KGSL_CONTEXT_NO_GMEM_ALLOC = 0x2`、`KGSL_CONTEXT_PREAMBLE = 0x10` ⇒ **`flags = 0x12`**
+才建得出上下文。`flags=0` 一律 EINVAL，跟 SELinux 无关。
+
+这一条很关键：拿到上下文之后 `GPU_COMMAND` 才有意义，而命令提交是 kgsl 大多数
+有堆操作 bug 的前置条件。
+
+## 4. sparse / VBO 路径结构性不可用
+
+```c
+long kgsl_ioctl_sparse_phys_alloc(...)
+{
+	if (!(device->flags & KGSL_FLAG_SPARSE))
+		return -ENOTSUPP;      /* 524 */
+```
+
+设备侧 `KGSL_FLAG_SPARSE` 没置位 ⇒ `SPARSE_PHYS_ALLOC` / `SPARSE_VIRT_ALLOC` /
+`SPARSE_BIND` 全部直接返回 `-ENOTSUPP`，`_sparse_add_to_bind_tree()`、
+`memdesc->cur_bindings`、`entry->bind_tree` 这些代码**根本走不到**。
+
+⇒ Qualcomm KGSL "reclaimed / in-reclaim objects can still be mapped into VBOs"
+（`vbo_count` 补丁，2023+）这类缺陷在这台机器上**不可达**，不用再考虑。
+
+## 5. `sizeof(struct kgsl_mem_entry)` ≈ 0x138 = 312 ⇒ kmalloc-512
+
+```
+kref refcount            0x00 (4)
+struct kgsl_memdesc      0x08 (0x88)
+  pagetable/hostptr/hostptr_count/useraddr/gpuaddr/physaddr/size/mapsize/
+  pad_to/priv/sgt/ops/flags/dev/attrs/pages/page_count/cur_bindings
+void *priv_data          0x90
+struct rb_node node      0x98 (0x18)
+unsigned int id          0xb0
+struct kgsl_process_private *priv  0xb8
+int pending_free         0xc0
+char metadata[65]        0xc4
+struct work_struct work  0x108 (0x20)
+spinlock_t bind_lock     0x128
+struct rb_root bind_tree 0x130
+```
+
+⇒ 一旦要在 kgsl 线上做回收，喷的对象要落在 **kmalloc-512**。
+现有 `sendmsg`/`msg_control` 喷法只要把 `msg_controllen` 调到 ~500 即可复用
+（每 socket 受 `optmem_max=20480` 限制 ⇒ 约 40 个/线程，仍然一线程一 socket）。
+
+## 6. 现在能打什么
+
+**可达**：`GPUOBJ_ALLOC / INFO / FREE / IMPORT / SET_INFO`、`GPUMEM_*`、
+`SYNSOURCE_*`、`CFF_SYNC_GPUOBJ`、`GPU_COMMAND`（有上下文）、`SUBMIT_COMMANDS`。
+
+**不可达**：sparse / VBO 绑定树（`KGSL_FLAG_SPARSE` 未置位）、
+以及任何需要 `KGSL_CONTEXT_SECURE` 的路径（MMU 未 secured ⇒ `-EOPNOTSUPP`）。
+
+**结论**：下一条线应该在 "IMPORT / MAP_USER_MEM / 命令提交 + `kgsl_mem_entry`
+生命周期" 这个交集里选，且必须挑 2021-06 之后才修的缺陷。
