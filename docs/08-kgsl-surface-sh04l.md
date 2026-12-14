@@ -110,3 +110,26 @@ struct rb_root bind_tree 0x130
 | `sendmsg`/`msg_control` 500B | 内容 100% 可控 | 每 socket 约 40 个（`optmem_max`），靠线程数堆 |
 
 ⇒ 回收 `kgsl_mem_entry` 时：前者大面积占位，后者铺内容。
+
+## 8. 排除项与相邻面（2026-12-14 续）
+
+| 候选 | 判定 | 依据 |
+|---|---|---|
+| CVE-2021-39648 | **排除** | 它属于 `usb: gadget: configfs` 的堆泄露，跟 kgsl 无关（4.14.215 才修） |
+| KGSL sparse/VBO 类（`vbo_count`） | **不可达** | `KGSL_FLAG_SPARSE` 未置位 ⇒ `-ENOTSUPP` |
+| CVE-2020-11239（import 失败路径） | **已修** | `unmap:` 分支已回填 `kgsl_destroy_ion()` |
+| `GPUOBJ_FREE_ON_EVENT`（timestamp/fence） | 引用计数是平衡的 | `set_pend` + ioctl 尾部 `put` + 事件回调 `put`；`process_release_memory` 见 `pending_free=1` 会跳过 put |
+
+### binder 面（新）
+
+`probe/binder_probe.c` 真机结果：
+
+```
+/dev/binder      open ok, VERSION ret=0 proto=8, mmap=ok
+/dev/hwbinder    open ok, VERSION ret=0 proto=8, mmap=ok
+/dev/vndbinder   open errno=13 (Permission denied)
+```
+
+⇒ shell 域**能开 binder 且能 mmap**（`BC_*` 还需要按协议补齐 handle/节点，本轮只验证到门开着）。
+binder 的 `binder_node`/`binder_ref`/`binder_transaction_buffer` 都是 kmalloc 对象，
+可以和上面那套 kmalloc-512/256 喷法接起来。
