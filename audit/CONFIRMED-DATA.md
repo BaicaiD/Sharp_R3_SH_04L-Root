@@ -113,6 +113,9 @@
 | "pselect success=1 ⇒ 载体打通" | 只证明 `select()` 返回 0 |
 | `enforcing` 在 `selinux_state+0` | 源码是 +1 |
 | `waiter_compact=0` | 4.14 是 0x50 布局，应为 1 |
+| `posix_timers_cache` 的 k_itimer 在 exec 后残留悬空 `it.cpu.entry` | **证伪（2026-12-14）**：`__exit_signal()` 里 `posix_cpu_timers_exit_group()` 会 `cleanup_timers(sig->cpu_timers)` 把节点 `list_del_init` 掉；`posix_cpu_timer_del` 跳过 `list_del` 已无害，`WARN_ON_ONCE(!list_empty())` 也不触发 |
+| `arm_timer()` 可以当 UAF 遍历触发器 | 遍历路径成立，但链表是空的，**无目标可打**；真机 4800 次 kmalloc-256 分配 + 600 次遍历零事件 |
+| `kmem_cache_create("posix_timers_cache", 240, 0, SLAB_PANIC, NULL)` 并入 kmalloc-256 | 成立（无 `SLAB_ACCOUNT` + `CONFIG_SLAB_MERGE_DEFAULT=y`），喷法与 cache 同一对象 |
 
 ## 9. 一句话给"换 CVE"用
 

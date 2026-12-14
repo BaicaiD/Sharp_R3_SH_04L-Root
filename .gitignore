@@ -52,3 +52,6 @@ audit/probe/sp2
 audit/probe/fg
 
 audit/probe/ct
+
+# 探针二进制
+cve_2026_64560_reclaim

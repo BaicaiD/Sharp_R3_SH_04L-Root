@@ -82,3 +82,16 @@ adb shell 'cd /data/local/tmp && ./ghost_req_probe'
 adb shell 'cd /data/local/tmp && NO_CARRIER=1 NO_TRIGGER=1 ./ghost_chain_probe2'  # 对照 A：SURVIVED
 adb shell 'cd /data/local/tmp && NO_CARRIER=1 ./ghost_chain_probe2'               # 对照 B：panic（UAF 存在）
 ```
+
+## 六、CVE-2026-64560 已结案（2026-12-14，证伪）
+
+`posix-cpu-timers` non-leader-exec 那条线**在这台机器上不成立**：
+`release_task(leader)` → `__exit_signal()` → `posix_cpu_timers_exit_group()` →
+`cleanup_timers(sig->cpu_timers)` 已经用 `list_del_init()` 把节点摘干净，
+`posix_cpu_timer_del()` 跳过 `list_del` 之后没有任何悬空引用。
+
+- 源码证据 + 真机证据（4800 次 kmalloc-256 分配 / 600 次链表遍历零事件）：
+  [`docs/07-cve-2026-64560-assessment.md`](../docs/07-cve-2026-64560-assessment.md) **§14**
+- 探针：[`probe/cve_2026_64560_reclaim.c`](probe/cve_2026_64560_reclaim.c)
+  （一线程一 socket、SOCK_STREAM 填队、绑核、持续 churn、用 `arm_timer()` 做同步遍历触发器）
+- 表：[`CONFIRMED-DATA.md`](CONFIRMED-DATA.md) §8 新增三行
