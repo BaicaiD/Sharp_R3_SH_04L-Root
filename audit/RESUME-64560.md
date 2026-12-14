@@ -58,6 +58,15 @@ adb push cve_64560_spray /data/local/tmp/ && adb shell chmod 755 /data/local/tmp
 
 ## 3. 下一步（按顺序，最多两次实验）
 
+### 3.0 喷法实测结果（2026-12-14）
+
+| 喷法 | 实测 | 结论 |
+|---|---|---|
+| `msgsnd`（msg_msg） | `msgget` → **errno 38 ENOSYS** | 不可用（无 SysV IPC） |
+| `add_key("user", 240)` | `errno 13 EACCES` | 不可用（SELinux 拒） |
+| AF_UNIX `sendmsg`（skb data） | 未测 | **下一步就测这个** |
+| `setxattr`（240B） | 未测 | 仅瞬时占位，只能做穿插 |
+
 ### 3.1 确认可用喷法
 
 写 `keytest.c`（10 行）：`add_key("user", "k", buf, 240, KEY_SPEC_PROCESS_KEYRING)`
