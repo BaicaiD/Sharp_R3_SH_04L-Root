@@ -191,3 +191,41 @@ grep -c binder_get_node_refs_for_txn  drivers/android/binder.c   → 4
 2021-04 的源码包里 ⇒ 这个 tarball **包含 CAF 提前合入的补丁**，和
 设备上 2021-04-26 的二进制不一定逐行一致。
 **从今往后：源码只用来"找候选"，判定必须以真机行为为准。**
+
+## 11. binder_node 属主死亡窗口：200 轮无异常
+
+`probe/binder_node_stress.c`：每轮 fork 子进程 → 发一条带 `BINDER_TYPE_BINDER`
+的事务给 handle 0 → 立刻 `_exit()`（`node->proc` 置 NULL，而 servicemanager
+仍持有 ref）→ 父进程等待，让 sm 释放 buffer 触发 `binder_dec_node()`。
+
+```
+[n] done loops=200 ok=200 fail=0
+```
+
+⇒ 这条朴素窗口是关着的（node 由 kref 保护，`binder_dec_node` 在 proc 为 NULL 时
+走延迟释放路径）。binder 线的"已知 UAF"到此全部排除：
+CVE-2023-20938 有补丁、node 生命周期有 kref、buffer 释放路径跑通且无异常。
+
+## 12. 阶段性判断（2026-12-14 末）
+
+**已确认可达、且都被能力化**：
+
+| 能力 | 状态 |
+|---|---|
+| KASLR slide | ✅ kgsl `dma_fence` 泄漏（CVE-2022-25664） |
+| `current->mm` + slab 页基址 | ✅ KernelSnitch |
+| kmalloc-256 可控喷 | ✅ `sendmsg`/`msg_control`，10k/s，驻留可控 |
+| kmalloc-512 可控喷 + 大面积占位 | ✅ 同上 + `GPUOBJ_ALLOC`（≥8192 个同驻留） |
+| kgsl 命令提交面 | ✅ `DRAWCTXT_CREATE(flags=0x12)` + `GPU_COMMAND` |
+| binder 事务环路 | ✅ looper / 事务 / 对象 / buffer 释放 / 读回复 |
+
+**缺的仍然是"一个能踩的洞"**：không phải shot——已知候选在这台机器上都已修补，
+而且这个源码包还含 CAF 提前合入（`binder_get_node_refs_for_txn` 就是 2023 的东西），
+所以"源码有洞"不等于"设备有洞"，只能真机验证。
+
+下一步只能在三条里选：
+1. **自审可达代码**（kgsl `kgsl_mem_entry` 生命周期 / binder `binder_ref` 计数），
+   找到新洞 → 接现成的回收能力。成本高、期望值中等。
+2. **回到 GhostLock**：现在有 slide + slab 泄漏 + 喷法，重新设计判据（把"panic"
+   换成"可控差异"）。成本中，但之前的 20+ 次 panic 表明判据本身要重做。
+3. **换设备/换镜像**：拿到设备真实 kernel 镜像后再做符号级比对。成本最高但最干净。
