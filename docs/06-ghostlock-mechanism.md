@@ -1193,3 +1193,66 @@ in/out/ex 共 120 B 落在 `[T-0x210, T-0x198)`；waiter 在 `[T-0x190, T-0x140)
   链里 `cbz x27` 直接跳过 `task_has_pi_waiters` / `task_top_pi_waiter`。
   ⇒ 「owner 必须是可控 `fake_task`」的前提不成立；第一个写点是
   `[7] rt_mutex_dequeue → rb_erase_cached`（808SH ELF `0xffffff800813bb98`）。
+
+## 16. 重开 GhostLock：判据换成"干净返回"（2026-12-14）
+
+### 16.1 判据找到了
+
+`rt_mutex_adjust_pi()` 自己就带提前返回（`kernel/locking/rtmutex.c`）：
+
+```c
+	waiter = task->pi_blocked_on;
+	if (!waiter || rt_mutex_waiter_equal(waiter, task_to_waiter(task))) {
+		raw_spin_unlock_irqrestore(&task->pi_lock, flags);
+		return;                       /* ← 不碰任何树，零风险 */
+	}
+	next_lock = waiter->lock;         /* 走到这里才开始危险 */
+```
+
+`rt_mutex_waiter_equal()` 在非 dl 情况下**只比 `prio`**：
+
+```c
+	if (left->prio != right->prio) return 0;
+```
+
+而 `task_to_waiter(task)` 就是把 task 指针当 waiter 用 ⇒ `right->prio` 就是
+`task_struct.prio`。`__sched_setscheduler()` 里 `__setscheduler()` 先更新 `p->prio`，
+**之后**才 `rt_mutex_adjust_pi(p)`（`sched/core.c:4443`，正好在 `task_rq_unlock` 之后）。
+
+⇒ **判据**：把 `waiter->prio` 画成与目标任务当前 `prio` 相等（nice=19 ⇒ 139），
+调用 `sched_setattr(tid, SCHED_NORMAL, 19)`。
+- 画中 ⇒ `rt_mutex_adjust_pi` 直接返回 ⇒ **进程存活 = 命中**
+- 画偏 ⇒ 进链 ⇒ panic
+
+不需要 dmesg，也不需要等 panic。
+
+### 16.2 `struct rt_mutex_waiter` 布局（4.14，无 DEBUG_RT_MUTEXES）
+
+```
+tree_entry     0x00 (rb_node)
+pi_tree_entry  0x18 (rb_node)
+task           0x30
+lock           0x38
+prio           0x40   ← 判据唯一关心的字段
+deadline       0x48
+size           0x50
+```
+
+waiter = `T-0x190` ⇒ **prio 在 `T-0x150`**，正好落在 `sendmsg` 的
+`name` 区（`T-0x168` 起，`name[0x18]`）。
+
+### 16.3 两个失败的喷法（都已真机验证）
+
+| 喷法 | 结果 | 原因 |
+|---|---|---|
+| `FILL13B`（填 `0x8b` **字节**） | 必然失败 | prio 是 4 字节 int，读到 `0x8b8b8b8b` ≠ 139 |
+| `WIDE139W`（整窗铺 32 位 139 模式） | **panic**（设备重启，uptime 归零） | 整窗铺满会同时覆盖 `tree_entry`/`pi_tree_entry`，而内核后续还要用这两个 rb_node ⇒ `rb_erase_cached` 炸 |
+
+⇒ **必须外科手术式地只改 `prio`（最多加 `deadline`），
+保留 `tree_entry` / `pi_tree_entry` / `task` / `lock` 的原始残留值。**
+
+### 16.4 下一步
+
+用现成的 `PRIO_OFF` 旋钮做**位置扫描**：每次只画 `prio=139` 一个 qword，
+偏移从 `name[0x10]` 到 `name[0x28]` 逐档试，命中那一档就会
+`SURVIVED` 而不是重启。
