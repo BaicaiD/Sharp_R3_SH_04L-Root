@@ -1406,3 +1406,58 @@ PI futex 的 `rt_mutex` 在 4.14 里嵌在 `struct futex_pi_state`（kmalloc 对
 2. `PRE` 一度改成 nice=19，导致后面的 `sched_setattr(nice=19)` 变成 no-op，
    判据全部"瞬间返回 0"（假阳性）——已改回 nice=1；
 3. `msg_namelen` 默认只有 40，`PRIO_OFF ≥ 0x28` 的档位其实没画进内核——扫描须配 `WIDE139W`（namelen=128）。
+
+## 21. GhostLock 在本机的终点：卡在"缺一次 task_struct 读"（2026-12-14）
+
+### 21.1 逻辑收口
+
+`rt_mutex_adjust_pi()` 的顺序是固定的：
+
+```c
+	waiter = task->pi_blocked_on;
+	if (!waiter || rt_mutex_waiter_equal(waiter, task_to_waiter(task))) return;  /* ← 唯一干净出口 */
+	next_lock = waiter->lock;
+	rt_mutex_adjust_prio_chain(task, RT_MUTEX_MIN_CHAINWALK, NULL, next_lock, NULL, task);
+```
+
+链内部 `if (next_lock != waiter->lock) goto out;` 读的是**同一处内存**，必然相等；
+`orig_waiter` / `top_waiter` 在 `adjust_pi` 入口都是 NULL。所以：
+
+> **`rt_mutex_waiter_equal()` 是唯一能让内核干净返回的闸门。**
+
+而它比较的右边 `task_to_waiter(task)->prio` 就是 `*(u32 *)(task + 0x40)`。
+
+### 21.2 实测：`task+0x40` 既不是 120 也不是 139
+
+`__setscheduler()` 先改 `p->prio`，之后才调 `adjust_pi`，所以判据要求
+"画进 waiter 的 prio == 调用后的 `p->prio`"：
+
+| 配置 | 调用后 p->prio | 画的 prio | 结果 |
+|---|---|---|---|
+| `SAFE_PRIO`（nice 0→19） | 139 | 139 | `call_returned=0` |
+| `PRIO120`（nice 1→0） | 120 | 120 | `call_returned=0` |
+| 带 600ms 延时重测 120 | 120 | 120 | `call_returned=0` |
+| 画 0 | — | 0 | **panic**（`lock` 被清零后踩 NULL） |
+
+⇒ 本机 `task+0x40` 处的值不属于 {120,139,0}，即 **`task_struct.prio` 不在 0x40**。
+`task_to_waiter()` 这个"把 task 指针当 waiter 用"的 hack 在本机构建上读的是别的字段。
+
+### 21.3 因此
+
+- GhostLock 的**悬空 `pi_blocked_on` 在本机是真实存在的**（触发后对同一 tid 的
+  `sched_setattr` 永不返回，触发前正常返回 0）；
+- 但**没有任何用户态可写的位置**能让 `rt_mutex_waiter_equal()` 成立
+  （`[T-0x2c8, T-0x141]` 全窗 × {0,120,139} 都试过）；
+- 于是必进链 → `lock = waiter->lock`（伪指针）→ `try_lock` 自旋并长期持有
+  `task->pi_lock`。
+
+**要往下走，必须先把 `task+0x40` 的真实值读出来**，也就是需要一次
+`task_struct` 读原语或等价的堆地址泄漏。这条与 `CONFIRMED-DATA.md` §9
+"最缺任意读 / 已知地址可控对象"完全一致。
+
+### 21.4 三条可选路线（按投入排序）
+
+1. **读 `task+0x40`**：任选一种小泄漏（例如某个 ioctl 返回未清零的栈/堆字段）；
+2. **给 `waiter->lock` 一个真实的 `struct rt_mutex *`**：需要 `futex_pi_state`
+   的 kmalloc-128 地址（KernelSnitch 目前只覆盖 `mm_struct`）；
+3. **放弃 GhostLock**，改用已有的回收能力去啃 kgsl/binder 的新洞。
