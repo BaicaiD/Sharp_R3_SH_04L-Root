@@ -159,3 +159,35 @@ binder 的 `binder_node`/`binder_ref`/`binder_transaction_buffer` 都是 kmalloc
 ⇒ shell 侧可以：建 looper、向 handle 0 提交带 `flat_binder_object` 的事务
 （内核据此为我们创建 `binder_node`），并接管 `BR_*` 队列。
 后续要补的一步：事务后延时再读，取 `BR_REPLY` / `BR_FAILED_REPLY`。
+
+## 10. binder 对象级触发器已挂上（2026-12-14）
+
+`probe/binder_objtest.c`：对 servicemanager 提交 `BINDER_TYPE_BINDER/HANDLE/FD`
+三种对象，写事务 → 轮询 `BR_*` → 对每个 transaction buffer 做 `BC_FREE_BUFFER`
+（即把 `binder_transaction_buffer_release()` 跑一遍）。
+
+```
+=== OBJ=0  [o] ENTER_LOOPER rc=0  [o] #0 obj=0 txn rc=0
+=== OBJ=1  [o] ENTER_LOOPER rc=0  [o] #0 obj=1 txn rc=0
+=== OBJ=2  [o] ENTER_LOOPER rc=0  [o] #0 obj=2 txn rc=0
+```
+
+三种对象全部被内核接受，释放路径也跑到，无异常。
+
+### 排除：CVE-2023-20938（binder node refcount UAF）
+
+源码里有修好的标记：
+
+```
+grep -c binder_get_node_refs_for_txn  drivers/android/binder.c   → 4
+2927: * Return: The target_node with refs taken or NULL if no @node->proc is NULL.
+```
+
+⇒ 这条已经带补丁，**排除**。
+
+### 方法学修正（重要）
+
+`binder_get_node_refs_for_txn` 是 2023 年才有的东西，却出现在标注为
+2021-04 的源码包里 ⇒ 这个 tarball **包含 CAF 提前合入的补丁**，和
+设备上 2021-04-26 的二进制不一定逐行一致。
+**从今往后：源码只用来"找候选"，判定必须以真机行为为准。**
