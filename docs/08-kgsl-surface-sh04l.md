@@ -258,3 +258,47 @@ CVE-2023-20938 有补丁、node 生命周期有 kref、buffer 释放路径跑通
 - `drivers/char/diag/`（Qualcomm diag，权限面宽、历史漏洞多）。
 
 方法同样用 diff：把这些目录与 coral 分支逐文件对比，**差异最大的文件 = 最久没人碰的代码**。
+
+## 14. 厂商私有面 diff 结果（2026-12-14 收尾）
+
+同样对 `android-msm-coral-4.14-t-beta-4` 逐文件比：
+
+| 文件 | 我们 | 新版 | diff | 内容性质 |
+|---|---|---|---|---|
+| `staging/android/ion/ion.c` | 1402 | 1411 | **123** | tracepoint + `kmap` 重构；唯一安全项是 `kmap_cnt == INT_MAX` 溢出护栏（需 2^31 次 kmap，实际不可触发） |
+| `staging/android/ashmem.c` | 906 | 918 | 14 | 只加了 lockdep class（`backing_shmem_inode_class`），纯调试 |
+| `char/diag/diagchar_core.c` | 4596 | 4609 | 25 | 版权头、`wake_timer`、换行格式，无逻辑差 |
+| `staging/android/ion/ion-ioctl.c` | 138 | 138 | **0** | 完全一致 |
+| `staging/android/ion/ion_heap.c` | 375 | 375 | **0** | 完全一致 |
+
+### 结论（这条线到此为止）
+
+把这台机器上所有**用户态可达**的驱动都跟 AOSP 4.14 末期比过一遍：
+
+```
+kgsl.c 47 / kgsl_iommu.c 15 / kgsl_drawobj.c 37(重构) / kgsl_sync.c 0 / kgsl_pwrctrl.c 0
+binder.c 3 / ion.c 123(trace+kmap) / ion-ioctl.c 0 / ion_heap.c 0 / ashmem.c 14(lockdep) / diag 25(格式)
+```
+
+**全部"已同步"，没有一个遗留的已知修复缺口。**
+
+这就完整解释了本轮的连续失败：CVE-2020-11239、CVE-2021-39648、CVE-2023-20938、
+KGSL VBO、binder node 生命周期…… 逐个都被打回 —— 不是我们查错了，
+是**这台设备的 4.14 树被 CAF 一直更到了末端**。
+
+### 现在的真实处境
+
+| 资产 | 状态 |
+|---|---|
+| KASLR slide、`current->mm`、slab 页基址 | ✅ 可用 |
+| kmalloc-256/512 可控喷 + 大规模占位 | ✅ 已验证（10k/s、8192 驻留） |
+| kgsl 命令提交面 | ✅ `flags=0x12` + `GPU_COMMAND` |
+| binder 完整事务环路 | ✅ looper/对象/buffer 释放/读回复 |
+| GhostLock 悬空 `pi_blocked_on` | ✅ 可稳定触发 |
+| **可写内核地址 / 任意读** | ❌ 缺 |
+| **一个未修的内存安全缺陷** | ❌ 没有（可达面已全部同步） |
+
+后续只有两条现实的路：
+1. **自审求新洞**（kgsl/binder 已同步，只能往 Sharp 私有代码或逻辑缺陷方向挖，
+   没有先验成功率）；
+2. **回到泄漏**：打通"数据侧地址泄漏"，GhostLock 那条悬空 `pi_blocked_on` 立刻就能用。
