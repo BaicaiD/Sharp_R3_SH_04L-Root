@@ -82,3 +82,8 @@ adb shell 'cd /data/local/tmp && ./ghost_req_probe'
 adb shell 'cd /data/local/tmp && NO_CARRIER=1 NO_TRIGGER=1 ./ghost_chain_probe2'  # 对照 A：SURVIVED
 adb shell 'cd /data/local/tmp && NO_CARRIER=1 ./ghost_chain_probe2'               # 对照 B：panic（UAF 存在）
 ```
+
+## 七、会话权威状态（2026-12-14）
+
+> 真机验证输出 + 推导标注 + 推进方向 → [](../docs/10-STATUS-2026-12-14.md)
+> 该文件**只追加**，不改写本目录与  中已有的已验证表格。
