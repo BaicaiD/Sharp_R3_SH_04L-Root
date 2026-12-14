@@ -1374,3 +1374,35 @@ PI futex 的 `rt_mutex` 在 4.14 里嵌在 `struct futex_pi_state`（kmalloc 对
 `waiter->lock = <真实 rt_mutex>` → `try_lock` 成功 → 走
 `requeue_lock_waiter()` → `rt_mutex_dequeue/rt_mutex_enqueue` 用**我们控制的
 `tree_entry`/`pi_tree_entry`/`prio`** 操作 rb 树 ⇒ 才是可写的原语。
+
+## 20. 扫窗结论：prio 相等判据在本机不可用（2026-12-14 晚）
+
+用监测脚本（`run_probe.sh`）做了系统扫描。判据：触发后立刻 `sched_setattr(nice=19)`，
+若画中 `waiter->prio` 则 `rt_mutex_adjust_pi` 在**拿任何锁之前**返回 ⇒ `call_returned=1`；
+画不中则进链 ⇒ `call_returned=0`。
+
+| 覆盖窗口 | 来源 | 结果 |
+|---|---|---|
+| `[T-0x168, T-0x141]`（name 40B，8 字节步进全扫） | `sendmsg.name` | 全部 `call_returned=0` |
+| `[T-0x1e8, T-0x169]`（iovstack 整段铺 139） | `sendmsg.iovstack` | `0` |
+| `[T-0x1c9, T-0x141]`（name 128B 整段铺 139） | `sendmsg.name`（`WIDE139W`） | `0` |
+| `[T-0x248, T-0x1c9]`（sendmmsg 的 address 段） | `sendmmsg + WIDE139W` | `0` |
+| `[T-0x2c8, T-0x249]`（sendmmsg 的 iovstack 段） | `sendmmsg + IOV139` | `0` |
+
+即 `[T-0x2c8, T-0x141]` 内**任何** 4 字节对齐位置填 139 都无法让判据成立。
+
+⇒ 结论：本机 `rt_mutex_waiter_equal(waiter, task_to_waiter(task))` 的右侧
+并不等于"我们在 `/proc/<tid>/stat` 里看到的 prio"。`task_to_waiter()` 是把 task 指针
+当 waiter 用（读 `task+0x40`），这要求 `task_struct.prio` 恰好在 0x40；
+本机这个偏移若不同，`right->prio` 读到的就是别的字段，**画任何 prio 都不会相等**。
+
+这条判据可以宣布作废。回到 `[7]` 通道或换判据之前，必须先补同一个东西：
+**一个合法的内核指针**（`struct rt_mutex *`），或者一次 `task_struct` 字段泄漏。
+
+### 附带修掉的 harness 缺陷（都有真机证据）
+
+1. `tgkill` 从来没发过（只有 `(void)g_waiter;`）——补上后**反而不触发悬空**：
+   信号唤醒走 `handle_early_requeue_pi_wakeup()` 的干净回卷路径 ⇒ 用 `NO_SIG=1` 保留超时路径；
+2. `PRE` 一度改成 nice=19，导致后面的 `sched_setattr(nice=19)` 变成 no-op，
+   判据全部"瞬间返回 0"（假阳性）——已改回 nice=1；
+3. `msg_namelen` 默认只有 40，`PRIO_OFF ≥ 0x28` 的档位其实没画进内核——扫描须配 `WIDE139W`（namelen=128）。

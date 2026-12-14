@@ -266,8 +266,8 @@ static void *consumer_thread(void *arg) {
   { /* 基线：触发之前对同一 tid 打一次 sched_setattr，验证 API 本身不卡 */
     int t0 = atomic_load(&waiter_tid);
     errno = 0;
-    int r0 = sched_setattr_pol(t0, SCHED_NORMAL, 19);
-    fprintf(stderr, "[probe] PRE sched_setattr(tid=%d nice=19) ret=%d errno=%d\n", t0, r0, errno);
+    int r0 = sched_setattr_pol(t0, SCHED_NORMAL, 1);
+    fprintf(stderr, "[probe] PRE sched_setattr(tid=%d nice=1) ret=%d errno=%d\n", t0, r0, errno);
   }
   while (!atomic_load(&painted)) __asm__ volatile("yield" ::: "memory");
   { int d = getenv("DELAY_MS") ? atoi(getenv("DELAY_MS")) : 300; if (d > 0) usleep(d * 1000); }
@@ -324,7 +324,7 @@ int main(void) {
   /* 原代码这里只写了 (void)g_waiter; —— 信号从来没真正发出去。
    * 现在按设计发：EDEADLK 之后立刻用 SIGUSR1 唤醒 waiter，
    * 走 handle_early_requeue_pi_wakeup() 的 -ERESTARTNOINTR 分支。 */
-  {
+  if (!getenv("NO_SIG")) {
     int wt = atomic_load(&waiter_tid);
     if (wt > 0) {
       int rr = (int)syscall(SYS_tgkill, getpid(), wt, SIGUSR1);
