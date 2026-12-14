@@ -64,8 +64,18 @@ adb push cve_64560_spray /data/local/tmp/ && adb shell chmod 755 /data/local/tmp
 |---|---|---|
 | `msgsnd`（msg_msg） | `msgget` → **errno 38 ENOSYS** | 不可用（无 SysV IPC） |
 | `add_key("user", 240)` | `errno 13 EACCES` | 不可用（SELinux 拒） |
-| AF_UNIX `sendmsg`（skb data） | 256/256 发送成功、单轮不崩 | 可用，但 200B 正文的 skb 数据多半落 kmalloc-512 ⇒ **下一步扫 SPRAY_LEN** |
+| AF_UNIX `sendmsg`（skb data） | 512/512 发送成功；`SPRAY_LEN` 扫 64/128/176/240 **全部存活** | 喷洒可用，但**没有可观测命中**（`/proc/slabinfo` 在本机不存在，无法确认落档） |
 | `setxattr`（240B） | 未测 | 仅瞬时占位，只能做穿插 |
+
+### 3.0.1 长度扫描结论（2026-12-14 晚）
+
+`SPRAY_LEN ∈ {64,128,176,240}` × `MSG_N=512`：全部 `skb ok=512/512` 且**不崩**。
+`/proc/slabinfo` 在本机不存在（`No such file`），无法用 slab 计数确认落档。
+
+⇒ 结论：**换个长度再试这条路已经走到头**。下一次不要再扫长度，直接做下面两件事之一：
+1. **伪造 + 强制 list_del**：把 skb 内容伪造成「`it.cpu.expires` 已到期、`it_interval=0`」，
+   让 `run_posix_cpu_timers()` 主动对 freed 节点摘链 —— 这才是会产生写/崩的动作；
+2. 换 `SOCK_STREAM` 或 `setxattr(240)` 做对照，确认到底是没回收，还是回收了但遍历不崩。
 
 ### 3.1 确认可用喷法
 
