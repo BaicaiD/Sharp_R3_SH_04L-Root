@@ -1,0 +1,77 @@
+# 09 —— 数据侧泄漏打通方案（2026-12-14）
+
+> 目标：给 GhostLock 的 `waiter->lock` 找一个**已知内核地址、内容全零、可写**的假
+> `struct rt_mutex`。有了它，`rt_mutex_adjust_prio_chain()` 就能走完并干净返回，
+> GhostLock 那条悬空 `pi_blocked_on` 立刻从"DoS"变成可控原语。
+
+## 1. 现有资产（真机已验证）
+
+| 资产 | 证据 |
+|---|---|
+| kgsl 页级内核读 | `/data/local/tmp/kgslD` 真机输出：`ops=ffffff8c5cfa9a98`、`object=ffffffcc2021a020` |
+| KASLR slide | 同一路径，`SH04L_IMAGE_DELTA=-0x800` 自检通过 |
+| `current->mm` + slab 页基址 | KernelSnitch（`docs/05`） |
+| kmalloc-256/512 可控喷 | `sendmsg/msg_control`、`GPUOBJ_ALLOC`（8192 驻留） |
+| kgsl 命令提交面 | `DRAWCTXT_CREATE(flags=0x12)` + `GPU_COMMAND` |
+
+`kgslD` 的机制（`leak/src/adreno_kernel.c`）：把一个 anon 页映射给 GPU，然后把该页的
+物理页让给内核 slab（先关 `OBJ_SPRAY` 个 fence、再 `io_setup` 让 kioctx 占位），
+再用 `GPU_COMMAND` 写命令把**内核对象的内容**读回用户缓冲。也就是：
+**我们能读"自己映射的物理页被谁复用了"的那个对象。**
+
+## 2. 关键发现：`kgsl_mem_entry` 里有自指针（可给出精确堆地址）
+
+`kgsl_mem_entry_create()` 只做 `kzalloc`，不初始化 `work`；
+但 `kgsl_mem_entry_put_deferred()`（`drivers/gpu/msm/kgsl.c:2198` 附近）会：
+
+```c
+	INIT_WORK(&entry->work, _deferred_put);
+	schedule_work(&entry->work);
+```
+
+workqueue 执行完会 `list_del_init(&work->entry)` ⇒ **`work.entry.next/prev` 指回自己**。
+`_deferred_put()` 之后对象被 `kfree`，但 0x110 处的自指针**留在原地**
+（SLUB 的 freelist 指针只覆盖偏移 0）。
+
+于是：**读一页被释放的 `kgsl_mem_entry`，偏移 0x110 的 qword 就是该对象自己的内核 VA。**
+
+`kgsl_mem_entry` 布局（`docs/08` §5）：
+
+```
+0x000 kref / memdesc(0x88) / priv_data(0x90) / rb_node(0x98) / id(0xb0) / priv(0xb8)
+0x0c0 pending_free / 0x0c4 metadata[65]  ← 用户可控，可全零 ⇒ 假 rt_mutex 首选
+0x108 work_struct { data(0x108), entry(0x110), func(0x120) }
+0x128 bind_lock / 0x130 bind_tree
+```
+
+对象大小 0x138 ⇒ kmalloc-512，一个 4K 页 8 个。
+
+## 3. 假 `struct rt_mutex` 的落点
+
+`struct rt_mutex`（4.14）：`wait_lock`(0x00, spinlock) / `wait_list`(0x08, list_head) / `owner`(0x18)。
+
+把 `waiter->lock` 指向 **某个活着的 `kgsl_mem_entry` 的 `metadata[]`**（= entry + 0xc4）：
+
+- `wait_lock` = 0（metadata 我们填全零）⇒ `try_lock` 成功；
+- `wait_list` = 空（next/prev=0，链表操作会写成指向我们自己的节点）；
+- `owner` = 0 ⇒ 链在 `rt_mutex_owner(lock) == NULL` 处**干净结束**。
+
+`metadata` 是用户可控字段，被内核写几个指针也无害（我们本来就能改它）。
+
+## 4. 执行步骤
+
+1. `GPUOBJ_ALLOC` 喷 N 个 `kgsl_mem_entry`，metadata 填 0；
+2. 挑一个走 `kgsl_mem_entry_put_deferred()` 释放（得到带自指针的空闲槽）；
+3. 用 `kgslD` 的页读办法读那一页，取 `obj+0x110` ⇒ **对象 VA** ⇒ 页基址 ⇒ 同页 8 个对象地址；
+4. 选一个**活着**的兄弟对象，算 `lock = sibling + 0xc4`；
+5. GhostLock：触发 → 画 `waiter->lock = lock`（`LEAK_OBJ` 旋钮）→ `sched_setattr`；
+6. 判据：`call_returned=1`（链走完并返回）＝ 打通。
+
+## 5. 风险与退路
+
+- 步骤 3 依赖"被释放对象在页里保持未复用"——用 `CPU_PARTIAL` 控制即可（`kgslD` 已在用这招）；
+- 若 `metadata` 处被 `kgsl_mem_entry_destroy()` 清零（它不碰 metadata），或对象被复用，
+  就换 `bind_tree`（0x130，全零 8 字节）作落点，`owner` 落在 `entry+0x148`（越界到下一页，
+  需确认），或用页内下一个对象；
+- 最坏情况退回到用 `dma_fence` 对象（`kgslD` 已给地址）作落点，但它 `+0` 不是 0，
+  需要 `lock = fence + 8` 之类的偏移试验。
