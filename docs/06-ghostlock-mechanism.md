@@ -1298,3 +1298,40 @@ waiter = `T-0x190` ⇒ **prio 在 `T-0x150`**，正好落在 `sendmsg` 的
    绕开当前的卡点；
 3. 若确认卡在 `pi_lock`，则本轮的"干净返回"判据需要换成"**打完后进程仍可正常
    syscall**"这类弱判据。
+
+## 18. 悬挂点定位：卡在 `sched_setattr` 本身（2026-12-14 晚）
+
+加了实时监测（`probe/run_probe.sh`：后台跑 + 每 0.5s 探设备存活/uptime 回退，
+设备一掉立刻判 PANIC，不再白等超时），并用它重跑了全部组合。
+
+| 组合 | `call_returned` | 设备 |
+|---|---|---|
+| 不画（`NO_CARRIER=1`） | 0 | 存活 |
+| `ONLY_PRIO` + `prio=139`，`PRIO_OFF=0x10/0x14/0x18/0x1c` | 0 | 存活 |
+| `IOV139`（iovstack 段） / `SENDMMSG=1`（深层窗口） | 0 | 存活 |
+| 触发前 `nice=19`（prio 139）+ 画 `prio=120` + 打 `nice=0` | 0 | 存活 |
+| `ONLY_PRIO` + `prio=0`（`limit=200000`） | — | **panic** |
+| `PRE`（触发之前同一 tid 打 `sched_setattr`） | **ret=0** | 存活 |
+
+三条硬事实：
+
+1. **触发前**对同一 tid 的 `sched_setattr` 正常返回（`PRE ret=0`）⇒ API 没问题；
+2. **触发后**任何组合都不返回，**包括完全不画的对照** ⇒ 卡点属于触发后的内核状态，
+   与喷洒无关；
+3. 只有 `limit=200000` + `prio=0` 会 panic ⇒ 那是一次次重打里某次踩到了 `lock`
+   （`ONLY_PRIO` 会把 `name` 区整体清零，`waiter->lock` 变 NULL）。
+
+⇒ 结论修正：**`sched_setattr` 不是这台机器上可用的判据触发器**。
+悬空的 `pi_blocked_on` 会让它卡在拿 `p->pi_lock` / rq lock 这一步，链根本没走到
+`rt_mutex_waiter_equal()`。
+
+### 下一步：换到真正的写原语通道
+
+GhostLock 的原始通道是 `[7] rt_mutex_dequeue → rb_erase_cached`，触发点是
+**PI futex 的 unlock**，不是 `sched_setattr`。探针本来就有这条路径
+（waiter 线程在 `stop_spin` 之后 `FUTEX_UNLOCK_PI(&f_pi_chain)`），
+应当：
+1. 画完之后**立刻**自己 `FUTEX_UNLOCK_PI`（不等 2.3s，避免栈被其它 syscall 覆盖）；
+2. 用 `ONLY_PRIO` 只改 `prio`，`tree_entry`/`pi_tree_entry` 保留原值，
+   让 `rb_erase_cached` 用一个"合法节点 + 我们控制的 prio"去走；
+3. 判据改成"unlock 返回后进程还能正常 syscall"。

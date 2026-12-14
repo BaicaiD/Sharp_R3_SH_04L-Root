@@ -256,15 +256,16 @@ static void *consumer_thread(void *arg) {
   { /* 基线：触发之前对同一 tid 打一次 sched_setattr，验证 API 本身不卡 */
     int t0 = atomic_load(&waiter_tid);
     errno = 0;
-    int r0 = sched_setattr_pol(t0, SCHED_NORMAL, 1);
-    fprintf(stderr, "[probe] PRE sched_setattr(tid=%d nice=1) ret=%d errno=%d\n", t0, r0, errno);
+    int r0 = sched_setattr_pol(t0, SCHED_NORMAL, 19);
+    fprintf(stderr, "[probe] PRE sched_setattr(tid=%d nice=19) ret=%d errno=%d\n", t0, r0, errno);
   }
   while (!atomic_load(&painted)) __asm__ volatile("yield" ::: "memory");
+  { int d = getenv("DELAY_MS") ? atoi(getenv("DELAY_MS")) : 300; if (d > 0) usleep(d * 1000); }
   if (getenv("NO_TRIGGER")) { fprintf(stderr, "[probe] trigger SKIPPED (control)\n"); for (;;) pause(); }
   int tid = atomic_load(&waiter_tid);
   /* 关键：交替 nice，保证每次调用都走到 if (pi) rt_mutex_adjust_pi(p) */
   int nices[2] = { 19, 0 };
-  if (getenv("POLCNG") || getenv("SELFPRIO")) { nices[0] = 0; nices[1] = 0; }   /* policy 切换时保持 nice=0 -> prio=120 */
+  if (getenv("POLCNG") || getenv("SELFPRIO") || getenv("PRIO120")) { nices[0] = 0; nices[1] = 0; }   /* policy 切换时保持 nice=0 -> prio=120 */
   int limit = (getenv("SAFE_PRIO") || getenv("POLCNG") || getenv("PRIO120") || getenv("SELFPRIO")) ? 1 : 200000;
   for (int i = 0; i < limit; i++) {
     int pol = (getenv("POLCNG") || getenv("SELFPRIO")) ? SCHED_BATCH : SCHED_NORMAL;
@@ -310,7 +311,16 @@ int main(void) {
   /* futex_wake() 对带 rt_waiter 的 waiter 直接返回 -EINVAL，不能用来唤醒；
    * 改用信号：futex_wait 可中断，handle_early 走 -ERESTARTNOINTR 分支，
    * 同样不进 rt_mutex_wait_proxy_lock/cleanup。sa_flags=0 避免 SA_RESTART 重入。 */
-  (void)g_waiter;
+  /* 原代码这里只写了 (void)g_waiter; —— 信号从来没真正发出去。
+   * 现在按设计发：EDEADLK 之后立刻用 SIGUSR1 唤醒 waiter，
+   * 走 handle_early_requeue_pi_wakeup() 的 -ERESTARTNOINTR 分支。 */
+  {
+    int wt = atomic_load(&waiter_tid);
+    if (wt > 0) {
+      int rr = (int)syscall(SYS_tgkill, getpid(), wt, SIGUSR1);
+      fprintf(stderr, "[probe] tgkill(waiter=%d, SIGUSR1) ret=%d errno=%d\n", wt, rr, errno);
+    }
+  }
 
   for (int i = 0; i < 1500; i++) {          /* 等画像完成 */
     if (atomic_load(&painted)) break;
