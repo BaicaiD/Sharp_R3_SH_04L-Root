@@ -1502,3 +1502,60 @@ GhostLock 卡死的根因与 `CONFIRMED-DATA.md` §9 完全一致：
 
 要继续这条路，必须先补一个数据侧泄漏（`.bss`/堆对象地址）。否则按 §21.4 第 3 条，
 把已经建好的 kmalloc-256/512 回收能力转到 kgsl/binder 的新洞上更划算。
+
+## 23. 为什么这条链一直写不出来：**pselect 载体结构性够不到 waiter**（2026-12-14 14:06）
+
+仓库的写原语用 `pselect` 的 fd_set 作栈上载体（`fops.c` 的
+`pselect_put_waiter_word()` + `set_pselect_write_mode()`）。设备内核里有一条硬限制：
+
+```c
+/* include/linux/poll.h */
+#define FRONTEND_STACK_ALLOC   256
+#define SELECT_STACK_ALLOC     FRONTEND_STACK_ALLOC
+
+/* fs/select.c  core_sys_select() */
+long stack_fds[SELECT_STACK_ALLOC/sizeof(long)];      /* 256 字节 */
+size = FDS_BYTES(n);                                  /* = n/8 */
+if (size > sizeof(stack_fds) / 6)                     /* 6 张位图 */
+        bits = kvmalloc(6 * size, GFP_KERNEL);        /* ← 不再上栈 */
+```
+
+推导：
+
+```
+每张位图 ≤ 256/6 = 42 字节  ⇒  nfds ≤ 42*8 = 336 bit
+三张位图连续铺在栈上       ⇒  最多 126 字节
+仓库用的 nfds=320          ⇒  120 字节  → [T-0x210, T-0x198)
+```
+
+而真实的 `rt_mutex_waiter` 在 **`T-0x190`（0x50 字节）⇒ `[T-0x190, T-0x140]`**。
+
+> **载体窗口的终点 `T-0x198` 与 waiter 的起点 `T-0x190` 相差 8 字节，
+> 永远不重叠。** 而且 nfds 再往上加（>336）内核就改用 `kvmalloc`，
+> 栈上连 fd_set 都没有了 —— 也就是说 **这条路从设计上就不可能画出假 waiter**。
+
+这解释了仓库长久以来的现象：`[1/4] SELinux -> permissive` 之前一切正常
+（offset、slide、task 寻址、KernelSnitch 都在工作），一到真正写入就 panic；
+也解释了当年把 target 改成死 padding 时"即使 rb_erase 写成功也没反应"的误判
+—— 写入从来没有发生过。
+
+### 修法：换载体（`sendmsg`，不是 `pselect`）
+
+本仓库的探针 `audit/probe/ghost_chain_probe2.c` 已经证明 `sendmsg` 的栈帧可以画到 waiter：
+
+| 载体 | 覆盖区间 | 是否含 `[T-0x190, T-0x140]` |
+|---|---|---|
+| `pselect`（nfds≤336） | `[T-0x210, T-0x198)` | ❌ 差 8 字节，且无法再加 |
+| `sendmsg` iovstack | `[T-0x1e8, T-0x169]` | 部分 |
+| `sendmsg` name | `[T-0x168, T-0xe9]` | 部分 |
+| **`sendmsg` 两段合计** | **`[T-0x1e8, T-0xe9]`** | ✅ 完整覆盖 |
+
+而且实测已经证明这个载体的喷洒是被内核读到的：同一窗口填 `0` 会 panic、
+填 `139` 不会 —— 差别就来自画进去的值。
+
+### 落地步骤
+
+1. `fops.c` 的写路线改用 `sendmsg` 载体（iov 数组铺 `[T-0x1e8,T-0x169]`，
+   `msg_name` 铺 `[T-0x168,T-0xe9]`），按 `word` 索引映射到这两段；
+2. `PSELECT_SHIFT` 那套词索引逻辑保留，只换"写到哪段栈"；
+3. 用 `audit/probe/run_gl.sh` 做对照：设备掉线 = 失败，`alive after Ns` = 通过。
