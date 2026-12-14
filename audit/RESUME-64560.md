@@ -64,7 +64,7 @@ adb push cve_64560_spray /data/local/tmp/ && adb shell chmod 755 /data/local/tmp
 |---|---|---|
 | `msgsnd`（msg_msg） | `msgget` → **errno 38 ENOSYS** | 不可用（无 SysV IPC） |
 | `add_key("user", 240)` | `errno 13 EACCES` | 不可用（SELinux 拒） |
-| AF_UNIX `sendmsg`（skb data） | 未测 | **下一步就测这个** |
+| AF_UNIX `sendmsg`（skb data） | 256/256 发送成功、单轮不崩 | 可用，但 200B 正文的 skb 数据多半落 kmalloc-512 ⇒ **下一步扫 SPRAY_LEN** |
 | `setxattr`（240B） | 未测 | 仅瞬时占位，只能做穿插 |
 
 ### 3.1 确认可用喷法
