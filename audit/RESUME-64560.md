@@ -69,24 +69,21 @@ adb push cve_64560_spray /data/local/tmp/ && adb shell chmod 755 /data/local/tmp
 
 ### 3.0.2 struct k_itimer 字段偏移（808SH kernel.elf 反汇编实测）
 
- @ （808SH，独立符号，未内联）：
+`posix_cpu_timer_del` 在 808SH 里是独立符号（`0xffffff800816fb70`），反汇编直接给偏移：
 
 | 指令 | 结论 |
 |---|---|
-|  |  @ **0x98** |
-|  |  @ **0x78** |
-|  |  @ **0xa0** |
-|  /  |  @0x78 /  @0x80（0x78=120） |
-| （x8=0xdead000000000100） | list_del 后的 LIST_POISON1/2 写回 |
+| `ldr x19, [x0, #152]` | `it.cpu.task` @ **0x98** |
+| `add x21, x0, #0x78` | `&it.cpu.entry` @ **0x78** |
+| `ldr w8, [x20, #160]` | `it.cpu.firing` @ **0xa0** |
+| `ldp/stp x?, x?, [x20, #120]` | `entry.next` @0x78 / `entry.prev` @0x80 |
+| 删除后回写 0xdead000000000100 | LIST_POISON1/2 |
 
-⇒ 伪造布局（对象 240B = 0xF0）：
+伪造布局（对象 0xF0 = 240B）：`0x78 entry.next`、`0x80 entry.prev`、`0x98 task`、`0xa0 firing(0)`。
 
-
-
-⚠️ **注意**：反汇编里出现了  调用 ⇒ 本机 **CONFIG_DEBUG_LIST=y**，
- 会先校验 。
-所以“经典 unlink 双写”不是白给：prev/next 必须指向**能读且自洽**的内存（否则触发 WARN/拒绝），
-伪造时要先把这两处做成“指向我们控制的可读内核内存”。
+⚠️ 反汇编里有 `__list_del_entry_valid` 调用 ⇒ 本机 **CONFIG_DEBUG_LIST=y**：
+`list_del` 会先校验 `prev->next == entry && next->prev == entry`，
+所以 prev/next 不能乱填，必须指向“能读且自洽”的内存。
 
 ### 3.0.1 长度扫描结论（2026-12-14 晚）
 
