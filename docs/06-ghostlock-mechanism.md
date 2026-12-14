@@ -1461,3 +1461,44 @@ PI futex 的 `rt_mutex` 在 4.14 里嵌在 `struct futex_pi_state`（kmalloc 对
 2. **给 `waiter->lock` 一个真实的 `struct rt_mutex *`**：需要 `futex_pi_state`
    的 kmalloc-128 地址（KernelSnitch 目前只覆盖 `mm_struct`）；
 3. **放弃 GhostLock**，改用已有的回收能力去啃 kgsl/binder 的新洞。
+
+## 22. 路 1 / 路 2 的可行性结论（2026-12-14 收尾）
+
+### 22.1 路 1（读 `task+0x40`）：不可行
+
+`rt_mutex_waiter_equal()` 只能做**等值**比较，没有大小/序关系可用，
+所以它不能当"读出值"的 oracle。而且设备符号表直接给出了答案：
+
+```
+4.14 task_struct（offsets.h，来源 808SH kallsyms）：
+  prio 0xa8 / normal_prio 0xb0 / pi_lock 0x8c4 / pi_blocked_on 0x8e8
+```
+
+`task_to_waiter(task)->prio` 读的是 `task+0x40`，而本机 `prio` 在 **0xa8** ⇒
+这个 hack 在本机构建上读的是某个无关字段。**该闸门在本机不可满足**，无需再猜。
+
+（旁证：`§21` 实测 120/139/0 全不成立。）
+
+### 22.2 路 2（给 `waiter->lock` 一个合法指针）：缺地址来源
+
+链在 `owner == NULL` 时会干净结束，所以理论上只需要一个"全零且可写"的内核地址。
+两个来源都试过了：
+
+| 来源 | 结论 |
+|---|---|
+| `~/sym/kernel.elf`（808SH boot 镜像 kallsyms） | **只有 `t`/`T` 文本符号**（97042 + 28497 个），`b`/`B` 数据符号为 0 ⇒ 拿不到 `.bss` 地址 |
+| KernelSnitch | 只覆盖 `mm_struct`（`0x380`/order-3），验证器写死按 mm 字段；`futex_pi_state` 在 kmalloc-128，需另写验证器 |
+
+文本地址不可用（只读，`try_lock` 写入即 fault）。
+
+### 22.3 结论
+
+GhostLock 卡死的根因与 `CONFIRMED-DATA.md` §9 完全一致：
+**缺一个可写内核地址（或任意读）**。现有三个泄漏源都给不出它：
+
+- kgsl `dma_fence` → 只有 KASLR slide（且是文本符号级）；
+- KernelSnitch → 只有 `mm_struct` + 其 slab 页基址；
+- 808SH 符号表 → 只有文本符号。
+
+要继续这条路，必须先补一个数据侧泄漏（`.bss`/堆对象地址）。否则按 §21.4 第 3 条，
+把已经建好的 kmalloc-256/512 回收能力转到 kgsl/binder 的新洞上更划算。
