@@ -94,3 +94,19 @@ struct rb_root bind_tree 0x130
 
 **结论**：下一条线应该在 "IMPORT / MAP_USER_MEM / 命令提交 + `kgsl_mem_entry`
 生命周期" 这个交集里选，且必须挑 2021-06 之后才修的缺陷。
+
+## 7. kmalloc-512 两条喷法实测（`probe/kgsl512_spray.c`）
+
+```
+[512] mode=both threads=32 dwell=10 dur=1500ms
+[512] gpu live-limit=8192 (数组上限，不是内核上限)
+[512] gpu churn=14501 fails=0 in 1500ms      ≈ 9.7k 次/秒
+[512] ctl  allocs=15232                      ≈ 10k 次/秒（32 线程 × 10ms 驻留）
+```
+
+| 喷法 | 优点 | 限制 |
+|---|---|---|
+| `IOCTL_KGSL_GPUOBJ_ALLOC/FREE` | 直接是 `kgsl_mem_entry`，**一次可同时持有 ≥8192 个**，每个都有确定 GPU VA | 内容不可控 |
+| `sendmsg`/`msg_control` 500B | 内容 100% 可控 | 每 socket 约 40 个（`optmem_max`），靠线程数堆 |
+
+⇒ 回收 `kgsl_mem_entry` 时：前者大面积占位，后者铺内容。
