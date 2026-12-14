@@ -1256,3 +1256,45 @@ waiter = `T-0x190` ⇒ **prio 在 `T-0x150`**，正好落在 `sendmsg` 的
 用现成的 `PRIO_OFF` 旋钮做**位置扫描**：每次只画 `prio=139` 一个 qword，
 偏移从 `name[0x10]` 到 `name[0x28]` 逐档试，命中那一档就会
 `SURVIVED` 而不是重启。
+
+## 17. 判据落地与第一轮扫描结果（2026-12-14 晚）
+
+探针加了三件东西（`probe/ghost_chain_probe2.c`）：
+
+| 旋钮 | 作用 |
+|---|---|
+| `ONLY_PRIO` | 只写 `prio` 一个 qword（外科手术，避免踩 `tree_entry`/`pi_tree_entry`） |
+| `IOV139` | 只铺 iovstack 段 `[T-0x1e8, T-0x169]`，全填 32 位 139 模式 |
+| `PRE` / `VERDICT` | 触发前后各打一次，输出 `call_returned` 与 `ret` |
+
+### 真机数据
+
+```
+[probe] PRE sched_setattr(tid=3735 nice=1) ret=0 errno=0     ← 触发前 API 正常
+[probe] paint: ... prio=139
+[probe] VERDICT: painted=1 call_returned=0 ret=0 (waited 2000ms)   ← 触发后不返回
+```
+
+| 画法 | 结果 |
+|---|---|
+| 无画（`NO_CARRIER=1`） | 不 panic，但 `sched_setattr` 也不返回（`call_returned=0`） |
+| `PRIO_OFF=0x18` + `prio=139` | 同上，不返回 |
+| `PRIO_OFF=0x10 / 0x14 / 0x1c` + 139 | 同上，不返回 |
+| `IOV139`（iovstack 整段铺 139） | 同上，不返回 |
+| `PRIO_OFF=0x18` + `prio=0` | **panic，设备重启** |
+
+⇒ 三个事实：
+1. `prio` 的值确实被内核读到了（画 0 会炸、画 139 不炸），说明**喷洒确实落在 waiter 区域内**；
+2. 但从来没有观察到 `call_returned=1` ⇒ 没拿到"提前返回"这个干净结果；
+3. 连"完全不画"的对照也 `call_returned=0` ⇒ **`sched_setattr` 在触发后本来就不返回**，
+   卡点在 `rt_mutex_waiter_equal()` 之前（很可能在拿 `p->pi_lock` / rq lock 这一步），
+   与喷洒无关。
+
+### 下一步（按此顺序）
+
+1. 触发后先读一次 waiter 的 `/proc/<tid>/stat` 状态字母，确认它是不是卡在内核态
+   （D/R 且 `call_returned=0` 指向锁等待）；
+2. 换触发器：改用 `sched_setscheduler()`（policy 变更）或对 **owner** tid 打，
+   绕开当前的卡点；
+3. 若确认卡在 `pi_lock`，则本轮的"干净返回"判据需要换成"**打完后进程仍可正常
+   syscall**"这类弱判据。
