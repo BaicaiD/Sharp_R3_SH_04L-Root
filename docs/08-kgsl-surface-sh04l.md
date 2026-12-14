@@ -229,3 +229,32 @@ CVE-2023-20938 有补丁、node 生命周期有 kref、buffer 释放路径跑通
 2. **回到 GhostLock**：现在有 slide + slab 泄漏 + 喷法，重新设计判据（把"panic"
    换成"可控差异"）。成本中，但之前的 20+ 次 panic 表明判据本身要重做。
 3. **换设备/换镜像**：拿到设备真实 kernel 镜像后再做符号级比对。成本最高但最干净。
+
+## 13. diff 驱动的结果：kgsl/binder 已与 AOSP 4.14 末期同步（2026-12-14）
+
+构建机能直连 `android.googlesource.com`，于是直接拉最新 4.14 分支
+`android-msm-coral-4.14-t-beta-4`（Android 13 时期）做逐文件 diff：
+
+| 文件 | 我们的行数 | 新版行数 | diff 行数 | 结论 |
+|---|---|---|---|---|
+| `drivers/android/binder.c` | — | 6390 | **3** | 只差 `atomic_inc(&target_proc->tmp_ref)` 等，已同步 |
+| `drivers/gpu/msm/kgsl.c` | 5249 | 5296 | 47 | 全是重构（`check_vma` 我们本来就有） |
+| `drivers/gpu/msm/kgsl_iommu.c` | 2902 | 2907 | 15 | 已同步 |
+| `drivers/gpu/msm/kgsl_drawobj.c` | 1181 | 1168 | 37 | 重构：profiling buffer 校验从手写改成 `kgsl_gpuaddr_in_memdesc()` |
+| `drivers/gpu/msm/kgsl_sync.c` | 902 | 902 | **0** | 完全一致 |
+| `drivers/gpu/msm/kgsl_pwrctrl.c` | 3509 | 3509 | **0** | 完全一致 |
+
+⇒ **这解释了为什么逐个 CVE 候选都被"已修"打回来**：Sharp 的 4.14 树把 CAF
+一直更到了末端，kgsl/binder 这两块和 2024 年的 AOSP 4.14 基本一致。
+在这两个文件里找不到"低垂的果实"。
+
+### 下一步方向（换了攻击面）
+
+既然 kgsl/binder 已同步，剩下的价值在**厂商私有的、上游从未审计过的代码**：
+
+- `drivers/staging/android/`（ashmem / ion）——`offsets.h` 里已有 `ashmem_fops` 偏移，
+  说明链设计本来就打算用它；
+- Sharp 私有驱动（`diag`、`sharp/*`）；
+- `drivers/char/diag/`（Qualcomm diag，权限面宽、历史漏洞多）。
+
+方法同样用 diff：把这些目录与 coral 分支逐文件对比，**差异最大的文件 = 最久没人碰的代码**。
