@@ -133,3 +133,29 @@ struct rb_root bind_tree 0x130
 ⇒ shell 域**能开 binder 且能 mmap**（`BC_*` 还需要按协议补齐 handle/节点，本轮只验证到门开着）。
 binder 的 `binder_node`/`binder_ref`/`binder_transaction_buffer` 都是 kmalloc 对象，
 可以和上面那套 kmalloc-512/256 喷法接起来。
+
+## 9. binder 协议打通（2026-12-14）
+
+`BC_*` 的编码是**混用**的，这是前两版都 `-EINVAL` 的原因：
+
+| 命令 | 编码 | 值 |
+|---|---|---|
+| `BC_ENTER_LOOPER` | `_IO('c', 12)`（无负载） | `0x630c` |
+| `BC_TRANSACTION` | `_IOW('c', 0, struct binder_transaction_data)` | `0x40406300` |
+| `BC_FREE_BUFFER` | `_IOW('c', 3, binder_uintptr_t)` | — |
+| `BR_TRANSACTION` | `_IOR('r', 2, struct binder_transaction_data)` | — |
+
+真机（`probe/binder_probe2.c`，`/dev/binder`，fd 用 `O_NONBLOCK` 避免无活时挂住）：
+
+```
+[b] dev=/dev/binder fd=3 mmap=ok
+[b] BC_ENTER_LOOPER rc=0 used=4
+        [br] cmd=0x0000720c @0          ← BR_NOOP，looper 注册成功
+[b] BC_ACQUIRE(0) rc=-11               ← 写入被接受，read 无活 ⇒ EAGAIN
+[b] BC_TRANSACTION(handle0) rc=-11     ← 事务被接受（含 BINDER_TYPE_BINDER 对象）
+[b] drain rc=-11
+```
+
+⇒ shell 侧可以：建 looper、向 handle 0 提交带 `flat_binder_object` 的事务
+（内核据此为我们创建 `binder_node`），并接管 `BR_*` 队列。
+后续要补的一步：事务后延时再读，取 `BR_REPLY` / `BR_FAILED_REPLY`。
