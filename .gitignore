@@ -50,3 +50,5 @@ audit/probe/cve_64560_spray
 audit/probe/sp2
 
 audit/probe/fg
+
+audit/probe/ct
