@@ -40,3 +40,5 @@ audit/probe/waketest
 audit/probe/gl04_head
 audit/scan*.txt
 audit/debug_out.txt
+
+audit/probe/gp*

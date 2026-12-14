@@ -1,5 +1,7 @@
 # audit —— SH-04L GhostLock 复核与探针（2026-12-14）
 
+> **只想要“现在确定的数据” → 看 [`CONFIRMED-DATA.md`](CONFIRMED-DATA.md)**（已验证 / 未验证 / 已证伪三张表，换 CVE 时直接参考）
+
 本目录是「复核 + 真机验证 + 静态分析」的产物，**不是 exploit**。
 所有结论都标注了证据来源：真机运行、`kernel.elf` 反汇编、或 SH-04L 源码重建。
 

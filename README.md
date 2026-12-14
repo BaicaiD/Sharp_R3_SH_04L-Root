@@ -139,6 +139,8 @@ $CC -O2 -w -Isrc/core -Isrc/devices \
 
 ### 复核结论（2026-12-14，真机 + 源码重建）
 
+> 汇总表：[`audit/CONFIRMED-DATA.md`](audit/CONFIRMED-DATA.md)（已验证 / 未验证 / 已证伪）
+
 > 完整证据：[`audit/AUDIT-GhostLock-SH04L.md`](audit/AUDIT-GhostLock-SH04L.md)、[`audit/README.md`](audit/README.md)
 
 | 结论 | 依据 |
