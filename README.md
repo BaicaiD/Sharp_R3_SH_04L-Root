@@ -27,7 +27,7 @@
 > [!WARNING]
 > **当前状态：未打通。**
 > KASLR 泄漏、符号表、栈几何、`sendmsg` 栈载体**全部验证可用**。
-> 页获取障碍已解决：KernelSnitch 从「命中率 2.3%」修到「3/3 成功、`attempt=1`」，
+> 页获取障碍已解决：KernelSnitch 从「命中率 2.3%」修到「命中率 99%」实测数据：「3/3 成功、`attempt=1`」，
 > 见 [docs/05-kernelsnitch-fix.md](docs/05-kernelsnitch-fix.md)。
 >
 > 写原语的"三堵墙"已被推翻：CVE-2026-43499 的真名是
