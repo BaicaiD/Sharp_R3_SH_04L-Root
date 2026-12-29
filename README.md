@@ -24,7 +24,7 @@
 |---|---|---|
 | **exploit** | `lsp_gl --lsp`：futex PI UAF → sigreturn 栈载体 → rb_erase 写原语 → configfs 任意读写 → cred 提权 | ✅ 真机验证 |
 | **管理器 APK** | `manager/LSPRootManager.apk`：Shizuku 一键提权 + 用户态 `su` 白名单授权（免 PC） | ✅ 真机验证 |
-| **BakaSU LKM** | `manager/bakasu/`：Kagerou 模式 insmod 内核模块，让 BakaSU 管理器接管 | ⏳ 编译/签名已通，差最后一步（见其 README） |
+| **BakaSU LKM** | `manager/bakasu/`：insmod 内核模块，让 BakaSU 管理器接管 | ⏳ 编译/签名已通，差最后一步（见其 README） |
 
 ## 快速开始
 
