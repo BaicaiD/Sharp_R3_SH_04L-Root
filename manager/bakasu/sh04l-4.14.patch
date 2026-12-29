@@ -1,0 +1,178 @@
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+index 2ca10eb0..cbea6ef7 100644
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -154,7 +154,10 @@ ifdef CONFIG_KSU_TRACEPOINT_HOOK
+   $(info -- $(REPO_NAME): using Tracepoint Syscall Redirect Hook)
+ 
+   ifndef CONFIG_KSU_DISABLE_MANAGER
+-    kernelsu-objs += manager/pkg_observer.o
++    # pkg_observer uses 5.x fsnotify API; on older kernels rely on init-time crowning
++    ifeq ($(shell test \( $(VERSION) -gt 5 -o \( $(VERSION) -eq 5 -a $(PATCHLEVEL) -ge 10 \) \) && echo y),y)
++      kernelsu-objs += manager/pkg_observer.o
++    endif
+   endif
+ 
+   kernelsu-objs += hook/syscall_hook_manager.o
+diff --git a/kernel/compat/kernel_compat.h b/kernel/compat/kernel_compat.h
+index abf15c14..538cd4f8 100644
+--- a/kernel/compat/kernel_compat.h
++++ b/kernel/compat/kernel_compat.h
+@@ -47,6 +47,8 @@ static inline ssize_t ksu_strscpy_pad(char *dst, const char *src, size_t count)
+ #define strscpy_pad ksu_strscpy_pad
+ #endif
+ 
++
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+ #if defined(__aarch64__)
+ #define KSU_SYS_PREFIX(name) __arm64_sys_##name
+@@ -182,6 +184,46 @@ static_assert(1 == 0, "Unsupported architecture!");
+ 
+ extern long ksu_strncpy_from_user_nofault(char *dst, const void __user *unsafe_addr, long count);
+ 
++/* 4.14: raw strncpy_from_user_nofault does not exist; route to the compat wrapper */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) && !defined(KSU_OPTIONAL_STRNCPY)
++#define strncpy_from_user_nofault(dst, src, count) \
++    ksu_strncpy_from_user_nofault((dst), (const void __user *)(src), (count))
++#endif
++
++/* sizeof_field is 5.4+ */
++#ifndef sizeof_field
++#define sizeof_field(TYPE, MEMBER) sizeof((((TYPE *)0)->MEMBER))
++#endif
++
++/* copy_{from,to}_user_nofault are 5.8+; emulate with inatomic copies */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) && !defined(copy_from_user_nofault)
++#include <linux/uaccess.h>
++static inline long ksu_copy_from_user_nofault(void *dst, const void __user *src, long size)
++{
++    long ret;
++    mm_segment_t old_fs = get_fs();
++    set_fs(USER_DS);
++    pagefault_disable();
++    ret = __copy_from_user_inatomic(dst, src, size);
++    pagefault_enable();
++    set_fs(old_fs);
++    return ret ? -EFAULT : 0;
++}
++static inline long ksu_copy_to_user_nofault(void __user *dst, const void *src, long size)
++{
++    long ret;
++    mm_segment_t old_fs = get_fs();
++    set_fs(USER_DS);
++    pagefault_disable();
++    ret = __copy_to_user_inatomic(dst, src, size);
++    pagefault_enable();
++    set_fs(old_fs);
++    return ret ? -EFAULT : 0;
++}
++#define copy_from_user_nofault ksu_copy_from_user_nofault
++#define copy_to_user_nofault ksu_copy_to_user_nofault
++#endif
++
+ extern ssize_t ksu_kernel_read_compat(struct file *p, void *buf, size_t count, loff_t *pos);
+ extern ssize_t ksu_kernel_write_compat(struct file *p, const void *buf, size_t count, loff_t *pos);
+ 
+diff --git a/kernel/hook/syscall_hook.h b/kernel/hook/syscall_hook.h
+index 47df6b91..6c2c08bf 100644
+--- a/kernel/hook/syscall_hook.h
++++ b/kernel/hook/syscall_hook.h
+@@ -6,6 +6,12 @@
+ typedef sys_call_ptr_t syscall_fn_t;
+ #elif defined(__riscv)
+ typedef long (*syscall_fn_t)(const struct pt_regs *);
++#elif defined(__aarch64__)
++#include <linux/version.h>
++#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0)
++/* 4.14 arm64: sys_call_table is void*[], no syscall_fn_t typedef yet */
++typedef long (*syscall_fn_t)(const struct pt_regs *);
++#endif
+ #endif
+ 
+ extern syscall_fn_t *ksu_syscall_table;
+diff --git a/kernel/manager/manager_observer.h b/kernel/manager/manager_observer.h
+index 758c1343..369152d4 100644
+--- a/kernel/manager/manager_observer.h
++++ b/kernel/manager/manager_observer.h
+@@ -3,7 +3,8 @@
+ 
+ // 6.8- manual hook, disable manager -> ksu_observer killed
+ #if defined(CONFIG_KSU_DISABLE_MANAGER) ||                                                                             \
+-    (LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0) && !defined(CONFIG_KSU_TRACEPOINT_HOOK))
++    (LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0) && !defined(CONFIG_KSU_TRACEPOINT_HOOK)) ||                          \
++    LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+ static inline int ksu_observer_init(void)
+ {
+     return 0;
+diff --git a/kernel/supercall/supercall.c b/kernel/supercall/supercall.c
+index bdd763f9..f2405e75 100644
+--- a/kernel/supercall/supercall.c
++++ b/kernel/supercall/supercall.c
+@@ -17,6 +17,8 @@
+ #include "compat/kernel_compat.h"
+ #include "uapi/supercall.h"
+ #include "supercall/internal.h"
++#include "hook/syscall_hook.h"
++#include "compat/syscall_no.h"
+ #include "arch.h"
+ #include "klog.h" // IWYU pragma: keep
+ 
+@@ -159,6 +161,22 @@ static struct kprobe reboot_kp = {
+     .symbol_name = REBOOT_SYMBOL,
+     .pre_handler = reboot_handler_pre,
+ };
++
++#ifndef CONFIG_KPROBES
++/* Non-GKI kernels without kprobes (e.g. 4.14): intercept the magic reboot
++ * through the syscall-redirect hook instead. Only marked tasks are redirected,
++ * which covers ksud / manager / root shells. */
++long __nocfi ksu_hook_reboot(int orig_nr, const struct pt_regs *regs)
++{
++    int magic1 = (int)PT_REGS_SYSCALL_PARM1(regs);
++    if (magic1 != KSU_INSTALL_MAGIC1)
++        return ksu_call_syscall(orig_nr, regs);
++    int magic2 = (int)PT_REGS_PARM2(regs);
++    int cmd = (int)PT_REGS_PARM3(regs);
++    void __user *arg = ksu_task_user_ptr(PT_REGS_SYSCALL_PARM4(regs));
++    return ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
++}
++#endif
+ #endif
+ 
+ void __init ksu_supercalls_init(void)
+@@ -168,19 +186,34 @@ void __init ksu_supercalls_init(void)
+     ksu_supercall_dump_commands();
+ 
+ #ifdef CONFIG_KSU_TRACEPOINT_HOOK
++#ifdef CONFIG_KPROBES
+     rc = register_kprobe(&reboot_kp);
+     if (rc) {
+         pr_err("reboot kprobe failed: %d\n", rc);
+     } else {
+         pr_info("reboot kprobe registered successfully\n");
+     }
++#else
++    ksu_register_syscall_hook(__NR_reboot, ksu_hook_reboot);
++#ifdef CONFIG_COMPAT
++    ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(reboot), ksu_hook_reboot);
++#endif
++    pr_info("reboot hooked via syscall redirect (no kprobes)\n");
++#endif
+ #endif
+ }
+ 
+ void __exit ksu_supercalls_exit(void)
+ {
+ #ifdef CONFIG_KSU_TRACEPOINT_HOOK
++#ifdef CONFIG_KPROBES
+     unregister_kprobe(&reboot_kp);
++#else
++    ksu_unregister_syscall_hook(__NR_reboot);
++#ifdef CONFIG_COMPAT
++    ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(reboot));
++#endif
++#endif
+ #endif
+     ksu_supercall_cleanup_state();
+ }

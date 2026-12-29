@@ -1,0 +1,5 @@
+*.patch -text
+*.ko -text
+syms.txt -text
+*.der -text
+*.sh -text eol=lf

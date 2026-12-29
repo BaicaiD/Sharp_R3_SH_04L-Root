@@ -106,6 +106,7 @@ adb shell 'cd /data/local/tmp && LSPRIV_PERMISSIVE=1 ./lsp_gl --lsp'
 | `LSP_EXEC_SHELL=1` | root 后 fork+exec `/system/bin/sh` |
 | `LSP_EXEC_CMD='<cmd>'` | root 后 fork 子进程以 root 执行该命令（用于拉起 `lspd`，见 `manager/`） |
 | `LSPRIV_PERMISSIVE=1` | 同时把 `selinux_state.enforcing` 写 0 |
+| `LSP_KEYRING_OPEN=1` | 清零 builtin keyring 的 `restrict_link`，为注入模块签名证书开路（BakaSU LKM 路线，见 `manager/bakasu/`） |
 | `LSPRIV_TARGET_PID=<pid>` | 改指定进程的 cred（默认自身） |
 | `IMAGE_DELTA` | 默认 `-0x800`（kgsl 换算用；`--lsp` 的符号地址是 `kbase + off`，不叠加） |
 
@@ -135,9 +136,10 @@ $CC -O2 -w -Isrc/core -Isrc/devices \
 - APK（`manager/LSPRootManager.apk`，包名 `com.sh04l.lspmanager`）通过
   Shizuku UserService（shell 身份）执行 `lsp_gl --lsp`，提权成功后以 root
   拉起常驻 daemon `lspd`，对外提供标准 `su` 与白名单授权。
-- APK 自己充当管理器（授权开关 / 日志 / 状态）。**SukiSU / KernelSU /
-  BakaSU 无法对接**：本机 `CONFIG_MODULE_SIG_FORCE=y` + bootloader 已锁，
-  内核态路线全封死，故走纯用户态方案。
+- APK 自己充当管理器（授权开关 / 日志 / 状态）。内核态管理器（SukiSU /
+  KernelSU / BakaSU）原以为被 `CONFIG_MODULE_SIG_FORCE=y` + BL 锁封死，
+  后来找到**数据路线绕过**（keyring `restrict_link` 清零 + 自签证书），
+  BakaSU LKM 适配进行中，见下节与 `manager/bakasu/`。
 - 重启后全部失效（不改 boot、不刷模块），重新点「一键提权」即可。
 - 术语：Android 上对应 iOS「越狱」的概念是 **root / 提权**。
 
@@ -148,6 +150,25 @@ adb shell /data/local/tmp/lspd/lspctl status   # daemon 状态
 ```
 
 详见 [manager/README.md](manager/README.md)（架构 / 协议 / 验证记录 / 构建方法）。
+
+---
+
+## 🧬 BakaSU 内核模块适配（`manager/bakasu/`，进行中）
+
+按 [Kagerou](https://github.com/hsh114514/Kagerou) 模式（临时 root → insmod LKM → 管理器接管）：
+
+- ✅ BakaSU 内核模块已对 4.14.190-perf 编译通过（8 处兼容补丁 `sh04l-4.14.patch`；
+  无 KPROBES → reboot 魔数改走 syscall-redirect hook；tracepoint hook 可用）。
+- ✅ MODULE_SIG_FORCE 绕过：`sig_enforce` 在运行内核中被常量折叠（sysfs 路线死），
+  改走数据路线 —— `LSP_KEYRING_OPEN=1` 清零 builtin keyring `restrict_link`，
+  root 下 `add_key` 注入自签证书后 insmod 自签 `.ko`。
+- ✅ 符号绝对化工具 `kopatch`（Kagerou patch_ko.py 的 C 移植）+ `sign-file` 签名链；
+  管理器 APK（证书哈希与内核白名单匹配）与 `ksud` 已就绪。
+- ⏳ 卡在 `add_key` EACCES：根因已定位 —— builtin keyring `key->perm`（**+0x78**，
+  反汇编验证，与源码 offsetof 差 8）USR 位无 WRITE；下一步在 `LSP_KEYRING_OPEN`
+  里补写 `perm=0x3f3f3f3f`。
+
+完整进度档案 / 关键偏移 / 复现步骤：[manager/bakasu/README.md](manager/bakasu/README.md)。
 
 ---
 
@@ -281,14 +302,15 @@ boot image 头：v2 / page 4096 / kernel 0x27e0810 / ramdisk 0xb63ba0。
 Sharp_R3_SH_04L-Root/
 ├── README.md
 ├── bin/
-│   ├── lsp_gl_arm64            ★ 新链产物（已打通 root；含 LSP_EXEC_CMD / 信号掩码修复）
+│   ├── lsp_gl_arm64            ★ 新链产物（已打通 root；含 LSP_EXEC_CMD / LSP_KEYRING_OPEN / 信号掩码修复）
 │   ├── lspd_arm64 / su_arm64 / lspctl_arm64   用户态 root daemon / su / 管理 CLI
 │   └── ghostlock_arm64           旧链产物
 ├── manager/                    ★ APK 管理器（Shizuku 一键提权 + su 授权）
 │   ├── LSPRootManager.apk         构建产物（arm64）
-│   ├── native/                    lspd / su / lspctl / 协议头 / 测试辅助
+│   ├── native/                    lspd / su / lspctl / kopatch / keyadd / 协议头 / 测试辅助
 │   ├── apk/                       Manifest / AIDL / Java 源码
 │   ├── build_apk.sh               VM 端无 Gradle 构建链
+│   ├── bakasu/                 ★ BakaSU LKM 适配（补丁 / 模块 / 签名证书 / ksud / 管理器 / 进度档案）
 │   └── README.md                  架构 / 用法 / 验证记录
 ├── boot_dump/                  ★ 用 root 提取的 boot_a 分区（boot_a.img / .kernel / .ramdisk + 说明）
 ├── docs/
