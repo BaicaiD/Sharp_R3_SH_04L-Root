@@ -40,7 +40,7 @@ FUTEX_CMP_REQUEUE_PI 制造 pi_blocked_on 悬空 UAF
 旧链（`main.c` 的 `--shell`）最后卡在「写原语落地」：需要 KernelSnitch 拿到
 `mm_struct` → 推算 slab 页 → 在该页里造 `fake_lock` / `fake_top_waiter` / `fake_task`，
 才能满足 `rtmutex.c:550` 的 `task_top_pi_waiter(task)` 检查；同时 `pselect` 载体
-的 120 B 可控区与 `rt_waiter`（`T-0x190`）**零重叠**（见 `docs/03-pselect-cannot-reach-waiter.md`）。
+的 120 B 可控区与 `rt_waiter`（`T-0x190`）**零重叠**（见 `old` 分支 `docs/03-pselect-cannot-reach-waiter.md`）。
 
 新链对这两点都不再依赖：
 
