@@ -104,6 +104,7 @@ adb shell 'cd /data/local/tmp && LSPRIV_PERMISSIVE=1 ./lsp_gl --lsp'
 | `LSP_SPIN_TEST=1` | fake `wait_lock` 置忙，触发后链在 `[5]` 自旋 —— 证明 payload 落栈 |
 | `LSP_CRASH_TEST=1` | `W->lock` 改坏地址，触发即 panic —— 证明链读到了 payload |
 | `LSP_EXEC_SHELL=1` | root 后 fork+exec `/system/bin/sh` |
+| `LSP_EXEC_CMD='<cmd>'` | root 后 fork 子进程以 root 执行该命令（用于拉起 `lspd`，见 `manager/`） |
 | `LSPRIV_PERMISSIVE=1` | 同时把 `selinux_state.enforcing` 写 0 |
 | `LSPRIV_TARGET_PID=<pid>` | 改指定进程的 cred（默认自身） |
 | `IMAGE_DELTA` | 默认 `-0x800`（kgsl 换算用；`--lsp` 的符号地址是 `kbase + off`，不叠加） |
@@ -124,6 +125,29 @@ $CC -O2 -w -Isrc/core -Isrc/devices \
 ```
 
 > 在 `exploit/` 目录下执行。`lsp.c` 必须列进源文件；`-llog` 只给 watchdog 用（可选但建议）。
+
+---
+
+## 📱 用户态 Root 管理器（`manager/`，2026-12-29 新增）
+
+**一个 APK + Shizuku = 免 PC 一键提权 + su 授权管理。**
+
+- APK（`manager/LSPRootManager.apk`，包名 `com.sh04l.lspmanager`）通过
+  Shizuku UserService（shell 身份）执行 `lsp_gl --lsp`，提权成功后以 root
+  拉起常驻 daemon `lspd`，对外提供标准 `su` 与白名单授权。
+- APK 自己充当管理器（授权开关 / 日志 / 状态）。**SukiSU / KernelSU /
+  BakaSU 无法对接**：本机 `CONFIG_MODULE_SIG_FORCE=y` + bootloader 已锁，
+  内核态路线全封死，故走纯用户态方案。
+- 重启后全部失效（不改 boot、不刷模块），重新点「一键提权」即可。
+- 术语：Android 上对应 iOS「越狱」的概念是 **root / 提权**。
+
+```bash
+# 安装后：启动 Shizuku → APK 里授权 → 一键提权，然后：
+adb shell /data/local/tmp/lspd/su -c id        # uid=0(root)
+adb shell /data/local/tmp/lspd/lspctl status   # daemon 状态
+```
+
+详见 [manager/README.md](manager/README.md)（架构 / 协议 / 验证记录 / 构建方法）。
 
 ---
 
@@ -245,8 +269,9 @@ print('slide = %#x  align=%s' % (slide, slide % 0x200000 == 0))"
 | `boot_dump/boot_a.ramdisk` | 11,942,816 B | `46bce451c85f6322be4a2e25cf1c1d15` | gzip ramdisk |
 
 boot image 头：v2 / page 4096 / kernel 0x27e0810 / ramdisk 0xb63ba0。
-提取需要 `LSPRIV_PERMISSIVE=1`（enforcing 下 shell 域读不了块设备）且输出文件要先以 shell 身份建成 `0666`
-（root shell 的 `CapEff` 在 exec 后为 0，缺 `CAP_DAC_OVERRIDE`）；过程见 `boot_dump/README.md`。
+提取需要 `LSPRIV_PERMISSIVE=1`（enforcing 下 shell 域读不了块设备）。
+当时 root shell exec 后 `CapEff=0` 需预建 `0666` 输出文件；该问题后来已根因修复
+（cred `securebits` 含 `SECURE_NOROOT`，清零后 exec 保留完整 caps，见 `manager/README.md` §5）。
 
 ---
 
@@ -256,8 +281,15 @@ boot image 头：v2 / page 4096 / kernel 0x27e0810 / ramdisk 0xb63ba0。
 Sharp_R3_SH_04L-Root/
 ├── README.md
 ├── bin/
-│   ├── lsp_gl_arm64            ★ 新链产物（已打通 root）
+│   ├── lsp_gl_arm64            ★ 新链产物（已打通 root；含 LSP_EXEC_CMD / 信号掩码修复）
+│   ├── lspd_arm64 / su_arm64 / lspctl_arm64   用户态 root daemon / su / 管理 CLI
 │   └── ghostlock_arm64           旧链产物
+├── manager/                    ★ APK 管理器（Shizuku 一键提权 + su 授权）
+│   ├── LSPRootManager.apk         构建产物（arm64）
+│   ├── native/                    lspd / su / lspctl / 协议头 / 测试辅助
+│   ├── apk/                       Manifest / AIDL / Java 源码
+│   ├── build_apk.sh               VM 端无 Gradle 构建链
+│   └── README.md                  架构 / 用法 / 验证记录
 ├── boot_dump/                  ★ 用 root 提取的 boot_a 分区（boot_a.img / .kernel / .ramdisk + 说明）
 ├── docs/
 │   ├── 11-lsp-chain.md         ★ 新链完整文档（偏移 / 布局 / 调试方法 / 踩坑）
