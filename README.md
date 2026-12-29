@@ -234,6 +234,22 @@ print('slide = %#x  align=%s' % (slide, slide % 0x200000 == 0))"
 
 ---
 
+## 📦 已保存的提取物（`boot_dump/`）
+
+用 root 从 `/dev/block/sde28`（`boot_a`）提取并入库（详见 [boot_dump/README.md](boot_dump/README.md)）：
+
+| 文件 | 大小 | MD5 | 说明 |
+|---|---:|---|---|
+| `boot_dump/boot_a.img` | 96 MiB | `ca40ff5db1ddc998aeca0e00aa843805` | boot_a 整分区原始镜像 |
+| `boot_dump/boot_a.kernel` | 41,814,032 B | `d052c3e89e68ca4f672a7c1b6e9e5107` | 裸 arm64 Image（`ARMd` @0x38） |
+| `boot_dump/boot_a.ramdisk` | 11,942,816 B | `46bce451c85f6322be4a2e25cf1c1d15` | gzip ramdisk |
+
+boot image 头：v2 / page 4096 / kernel 0x27e0810 / ramdisk 0xb63ba0。
+提取需要 `LSPRIV_PERMISSIVE=1`（enforcing 下 shell 域读不了块设备）且输出文件要先以 shell 身份建成 `0666`
+（root shell 的 `CapEff` 在 exec 后为 0，缺 `CAP_DAC_OVERRIDE`）；过程见 `boot_dump/README.md`。
+
+---
+
 ## 📁 仓库结构
 
 ```
@@ -242,6 +258,7 @@ Sharp_R3_SH_04L-Root/
 ├── bin/
 │   ├── lsp_gl_arm64            ★ 新链产物（已打通 root）
 │   └── ghostlock_arm64           旧链产物
+├── boot_dump/                  ★ 用 root 提取的 boot_a 分区（boot_a.img / .kernel / .ramdisk + 说明）
 ├── docs/
 │   ├── 11-lsp-chain.md         ★ 新链完整文档（偏移 / 布局 / 调试方法 / 踩坑）
 │   ├── README.md                  文档索引

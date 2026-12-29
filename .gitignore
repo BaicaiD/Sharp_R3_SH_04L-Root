@@ -44,3 +44,9 @@ audit/debug_out.txt
 audit/probe/gp*
 
 audit/probe/cve_64560
+
+# boot dump 明确保留（覆盖上面的 *.img / *.bin）
+!boot_dump/
+!boot_dump/*.img
+!boot_dump/*.kernel
+!boot_dump/*.ramdisk
