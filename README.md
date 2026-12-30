@@ -163,7 +163,7 @@ adb shell getprop ro.build.version.incremental
 
 ### 其他注意
 
-- **签名密钥**：`manager/apk/assets/modsign.key` 是随 APK 分发的公开研究用演示密钥，仅用于设备端签名链路，**不构成任何安全边界**；面向他人分发时应在首次运行时为每台设备独立生成密钥对。
+- **签名密钥**：`manager/apk/assets/modsign.key` 是随 APK 分发的公开研究用演示密钥，仅用于设备端签名链路，**不构成任何安全边界**；首次运行时每台设备独立生成密钥对。
 - **32 位兼容**：4.14 上主动禁用 compat syscall hook，因此 32 位进程走原生内核路径；su、ksud、Atoll 均为 64 位，授权链路不受影响。
 
 ---
