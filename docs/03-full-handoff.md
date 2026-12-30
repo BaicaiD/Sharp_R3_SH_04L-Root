@@ -1077,7 +1077,7 @@ KASLR_SLIDE=<slide> IMAGE_DELTA=-0x800 \
 ## 20. ⭐⭐⭐ 读源码找到「写不生效」的确切原因
 
 源码在 Linux 侧：
-`/home/ricewine/sh04l_work/SH-04L_030000/LINUX/android/kernel/msm-4.14/kernel/locking/rtmutex.c`
+`$HOME/sh04l_work/SH-04L_030000/LINUX/android/kernel/msm-4.14/kernel/locking/rtmutex.c`
 
 ### 20.1 修正之前的误判
 

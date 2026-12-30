@@ -354,7 +354,7 @@ change:
 
 ```bash
 # VM 编译
-CC=/home/ricewine/android-ndk/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
+CC=$HOME/android-ndk/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
 $CC -O2 -static -o ghost_chain_probe2 ghost_chain_probe2.c -pthread
 
 # 真机
@@ -514,7 +514,7 @@ for (mm_struct_candidate = slab_addr; ...; mm_struct_candidate += ks->mm_struct_
 
 ### 12.1 用源码重建，实测帧偏移
 
-- 源码：`/home/ricewine/File/SH-04L_030000.tar.gz` 解出的
+- 源码：`$HOME/File/SH-04L_030000.tar.gz` 解出的
   `SH-04L_030000/LINUX/android/kernel/msm-4.14`（与之前 `~/sh04l_work` 里的 `futex.c`/`rtmutex.c` md5 完全一致）
 - 配置：`arch/arm64/configs/vendor/kars_defconfig`（设备配置）
 - 工具链：AOSP prebuilt `clang-r365631c`（9.0.8）、`clang-r377782d`（10.0.6）；设备用的是 `clang 10.0.7`（`/proc/version`）
