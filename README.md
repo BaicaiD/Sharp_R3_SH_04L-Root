@@ -149,7 +149,7 @@ FUTEX_CMP_REQUEUE_PI → -EDEADLK（rt_waiter 悬空 UAF）
 | SH-04L，但 OTA 过或内核构建号不同 | **需重新适配** | 先确认漏洞入口仍在，再重新导出 `manager/bakasu/syms_runtime.txt` 的符号偏移，核对 `exploit/src/devices/sh04l/offsets.h`，并重编 `.ko` |
 | 其他机型或内核版本 | **不可用 / 需移植** | 需另行移植漏洞偏移、task 偏移与 4.14 兼容补丁 |
 
-换机前先用三条命令自查，全部对得上才可直接用：
+先用三条命令自查，全部对得上才可直接用：
 
 ```bash
 adb shell getprop ro.build.fingerprint   # DOCOMO/SH-04L/SH-04L:11/S2351/03.00.01:user/release-keys
