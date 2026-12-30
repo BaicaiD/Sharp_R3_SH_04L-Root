@@ -180,7 +180,7 @@ Star-sh04l 的 `docs/02-progress-summary.md` 记录的正是这个：
 
 ## 五、新增/修改的文件
 
-### Kagerou poc 树（`D:\Google\Sharp\kagerou\Kagerou-main\poc\`）
+### Kagerou poc 树（`<local_root>\Sharp\kagerou\Kagerou-main\poc\`）
 
 | 文件 | 状态 | 说明 |
 |---|---|---|

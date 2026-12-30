@@ -17,13 +17,13 @@
 | 项 | 值 |
 |---|---|
 | 设备 | SH-04L / 序列号 `357787090909137` / `4.14.190-perf #5` / Android 11 |
-| adb | `C:\Tools\platform-tools-latest-windows\platform-tools\adb.exe` |
+| adb | `<path/to/adb.exe>` |
 | 构建机 | `<user>@<build-host>`（Ubuntu 22.04 / 12 核 / 15 GB） |
-| SSH 私钥 | `D:\Google\dsh-ssh\sh04l_kbuild_key`（`cd` 到该目录再用相对路径，否则 Windows ssh.exe 解析失败） |
-| 共享目录 | Windows `D:\Google\` ↔ Linux `/mnt/google/`（双向实时） |
+| SSH 私钥 | `<path>\to\<ssh_key>`（`cd` 到该目录再用相对路径，否则 Windows ssh.exe 解析失败） |
+| 共享目录 | Windows `<local_root>\` ↔ Linux `/mnt/google/`（双向实时） |
 | NDK | `~/android-ndk/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang` |
 | 符号表 | `~/sym/kernel.elf`（125,751 符号，由 `kernel_extract.bin` 经 vmlinux-to-elf 恢复） |
-| Kagerou 源码 | `D:\Google\Sharp\kagerou\Kagerou-main\poc\` |
+| Kagerou 源码 | `<local_root>\Sharp\kagerou\Kagerou-main\poc\` |
 
 > ⚠ `kernel.elf` 在 `~/sym/` 下，用 `nm` 前必须 `cd ~/sym`，
 > 否则 `nm kernel.elf` 静默返回 0 行（不是文件损坏）。
@@ -93,7 +93,7 @@ adb shell 'cd /data/local/tmp && MAX_TRIES=30 ./kgslD 2>&1 | grep "ops address"'
 
 ### 2.2 SH-04L 设备配置 —— 已建好 ✅
 
-`D:\Google\Sharp\kagerou\Kagerou-main\poc\src\devices\sh04l\`
+`<local_root>\Sharp\kagerou\Kagerou-main\poc\src\devices\sh04l\`
 - `target.h` —— 编译期常量、`SH04L_SYM()`、struct 偏移、`KSTACK_*` 宏
 - `offsets.h` —— 运行时设备表条目 `"4.14.190-perf"`
 
@@ -243,7 +243,7 @@ adb shell 'cd /data/local/tmp && (ENV=... ./gl04 --stack-probe > t.log 2>&1 &); 
 
 ## 5. 文件清单
 
-### 工作区（`D:\Google\Sharp\SH-04L_030000\android\`）
+### 工作区（`<local_root>\Sharp\SH-04L_030000\android\`）
 
 ```
 CVE-2022-25664/

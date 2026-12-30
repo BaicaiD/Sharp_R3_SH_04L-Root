@@ -3,8 +3,8 @@
 #
 # 用法：
 #   1) 把你的 GitHub Personal Access Token 写入文件（只含 token 一行）：
-#        D:\Google\Sharp\.gh_token
-#      Windows:  notepad D:\Google\Sharp\.gh_token
+#        <local_root>\Sharp\.gh_token
+#      Windows:  notepad <local_root>\Sharp\.gh_token
 #      （需要 repo 权限：classic token 勾 "repo"，或 fine-grained 勾 Contents: Read and write）
 #
 #   2) 执行：

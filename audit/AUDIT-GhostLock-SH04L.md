@@ -5,7 +5,7 @@
 > 证据来源（全部可复现，不是推断）：
 > - `<user>@<build-host>:~/sym/kernel.elf`（47,928,582 B，125,751 符号，**同一 4.14.190 构建**）
 > - `~/sh04l_work/SH-04L_030000/LINUX/android/kernel/msm-4.14`（含 `.config`、`rtmutex.c`、`rtmutex_common.h`、`futex.c`、`net/socket.c`、`fs/read_write.c`、`fs/select.c`）
-> - `D:\Google\Sharp\sh04l-running.config`（设备运行态配置，6211 行）
+> - `<local_root>\Sharp\sh04l-running.config`（设备运行态配置，6211 行）
 > - 上游权威材料：CVE-2026-43499 公告、NebuSec IonStack part II 全文、LTP reproducer 描述
 
 ---
