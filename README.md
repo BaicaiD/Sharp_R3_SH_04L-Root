@@ -64,7 +64,7 @@ adb shell getenforce                # Enforcing
 ```
 
 > [!TIP]
-> 每次开机只需重复第 1–3 步。KASLR 基址在运行时自动探测，无需手动配置。
+> 每次开机只需重复第 1–3 步；装完模块后的激活步骤见 [装完模块后如何操作](#装完模块后如何操作late-load-必读)。KASLR 基址在运行时自动探测，无需手动配置。
 
 ### 方式 B · adb 命令行
 
@@ -135,6 +135,20 @@ FUTEX_CMP_REQUEUE_PI → -EDEADLK（rt_waiter 悬空 UAF）
 
 > [!IMPORTANT]
 > **仅供自有设备的安全研究使用**，请勿用于他人设备。
+
+### 装完模块后如何操作（late-load 必读）
+
+内核模块是在 zygote 启动**之后**才 `insmod` 的（late-load），因此 `ksud` 的 `post-fs-data` / `service.sh` 不会自动执行，ZygiskNext 的 sepolicy 规则与注入时机都会错过。只完成「提权并交接给 BakaSU」时，su 授权已生效，但 **LSPosed 仍会显示未激活**——这是正常现象，按下面顺序补齐即可：
+
+1. 启动 Shizuku 并授权 Atoll（重启后 Shizuku 会断开）。
+2. 打开 Atoll → 点 **「提权并交接给 BakaSU」**，等待「提权交接成功 · BakaSU 已接管」。
+3. 在 BakaSU Manager 中刷入模块 ZIP（如 ZygiskNext、LSPosed 或其他模块）。
+4. 回到 Atoll →「模块管理」→ 点 **「合并 modules_update」**，把新装/更新的模块合入 `/data/adb/modules`。
+5. 点 **「引导 LSPosed」**（一次完成 4.14 兼容 sepolicy、`zygiskd`、`lspd` 与 `zygote64` 重启）；仅安装 Zygisk 类模块时可点 **「引导 Zygisk」**。
+6. 打开 LSPosed Manager 确认显示 **「已激活」**，在「模块」页勾选要启用的模块，并强制停止对应目标 App 使其重新加载。
+
+> [!NOTE]
+> **速记**：每次开机重复第 1、2、5 步；只增删普通 systemless 模块时做第 4 步；凡涉及 Zygisk / LSPosed 必须做第 5 步。
 
 ### 同款设备可用性
 
