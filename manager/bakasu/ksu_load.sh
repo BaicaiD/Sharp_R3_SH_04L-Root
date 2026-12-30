@@ -40,6 +40,7 @@ log() {
 
 set_status() {
   echo "$1" > "$ST"
+  chmod 644 "$ST"   # 以 shell 身份运行的 Atoll UserService 需要读取交接状态
   log "STATUS: $1"
 }
 

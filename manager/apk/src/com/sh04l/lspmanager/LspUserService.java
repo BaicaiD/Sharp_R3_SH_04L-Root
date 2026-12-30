@@ -203,10 +203,15 @@ public class LspUserService extends ILspUserService.Stub {
                 writeLocalLog("prepare.log", "ERROR " + e);
                 return sb.toString() + "[ERROR] prepare module: " + e;
             }
-            String ho = run(new String[]{"/system/bin/sh", "-c",
-                    DIR + "/su -c '" + BAKASU_DIR + "/ksu_load.sh " + managerUid + "'"},
-                    ENV_BASE, "/data/local/tmp", true);
-            sb.append(ho);
+            // ksu_load.sh 结尾 lspctl stop 会停掉 lspd，导致 lspd/su 等不到响应而挂住并持有输出管道。
+            // 以 setsid 脱离管道后台执行，随后仅轮询 handoff.status 判定完成，成功后立即返回 UI。
+            run(new String[]{"/system/bin/sh", "-c",
+                    "rm -f " + BAKASU_DIR + "/handoff.status"}, ENV_BASE, "/data/local/tmp");
+            run(new String[]{"/system/bin/sh", "-c",
+                    "setsid " + DIR + "/su -c '" + BAKASU_DIR + "/ksu_load.sh "
+                            + managerUid + "' </dev/null >/dev/null 2>&1 &"},
+                    ENV_BASE, "/data/local/tmp");
+            sb.append("[handoff] 后台启动 ksu_load.sh\n");
             for (int i = 0; i < 15; i++) {
                 String fin = run(new String[]{"/system/bin/sh", "-c",
                         "cat " + BAKASU_DIR + "/handoff.status 2>/dev/null"}, ENV_BASE, "/data/local/tmp");
@@ -283,6 +288,11 @@ public class LspUserService extends ILspUserService.Stub {
 
     /** live=true 时逐行写入 LIVE_LOG，供 UI 在执行过程中实时轮询显示。 */
     private String run(String[] cmd, String[] env, String dir, boolean live) {
+        return run(cmd, env, dir, live, 300);
+    }
+
+    /** 带自定义超时；超时时清理继承输出管道的挂起子进程（如 lspd/su）。 */
+    private String run(String[] cmd, String[] env, String dir, boolean live, long timeoutSec) {
         if (live) {
             try {
                 new File(LIVE_LOG).getParentFile().mkdirs();
@@ -298,12 +308,17 @@ public class LspUserService extends ILspUserService.Stub {
             final StringBuilder sb = new StringBuilder();
             Thread t1 = drain(out, sb, live);
             Thread t2 = drain(err, sb, live);
-            boolean done = p.waitFor(300, TimeUnit.SECONDS);
+            boolean done = p.waitFor(timeoutSec, TimeUnit.SECONDS);
             if (!done) {
+                try {
+                    Runtime.getRuntime().exec(new String[]{"/system/bin/sh", "-c",
+                            "pkill -9 -f 'lspd/su -c' 2>/dev/null"});
+                } catch (Exception ignored) {
+                }
                 p.destroyForcibly();
-                t1.join(1000);
-                t2.join(1000);
-                return sb + "\n[TIMEOUT >300s, killed]";
+                t1.join(1500);
+                t2.join(1500);
+                return sb + "\n[TIMEOUT >" + timeoutSec + "s, killed]";
             }
             t1.join(3000);
             t2.join(3000);
