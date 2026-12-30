@@ -42,6 +42,7 @@
 | `manager/native/` | `keyadd`、`ksu_exec` 等原生工具源码 |
 | `manager/bakasu/` | BakaSU 4.14 兼容补丁 `sh04l-4.14.patch`、精确符号表、设备端补丁签名与交接脚本 |
 | `docs/11-lsp-chain.md` | 漏洞链偏移推导与调试记录 |
+| `docs/debloat/` | SH-04L 预装可逆精简清单、风险分级与一键停用/恢复脚本 |
 | `boot_dump/` | 从本机提取的 `boot_a` 分区（image / kernel / ramdisk） |
 | `old` 分支 | 早期探索路线的完整归档（GhostLock / KernelSnitch / pselect / CVE-2026-64560 评估） |
 
