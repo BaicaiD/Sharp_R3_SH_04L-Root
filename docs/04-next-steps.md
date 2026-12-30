@@ -161,9 +161,9 @@ CONFIG_MODULE_SIG_FORCE=y
 adb devices                          # 应看到 SH-04L
 
 # SSH（Windows 上必须先 cd）
-cd /d/Google/dsh-ssh && ssh -i ./sh04l_kbuild_key \
+cd <ssh_key_dir> && ssh -i ./<ssh_key> \
   -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
-  -o UserKnownHostsFile=/dev/null ricewine@192.168.159.128 'echo OK'
+  -o UserKnownHostsFile=/dev/null <user>@<build-host> 'echo OK'
 
 # 符号表
 ls ~/sym/kernel.elf                  # 47,928,582 字节 / 125,751 符号
@@ -196,9 +196,9 @@ aarch64-linux-gnu-objdump -d --start-address=$(nm kernel.elf | awk '$3=="futex_h
 
 ```bash
 # 编译
-cd /d/Google/dsh-ssh && ssh -i ./sh04l_kbuild_key \
+cd <ssh_key_dir> && ssh -i ./<ssh_key> \
   -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
-  -o UserKnownHostsFile=/dev/null ricewine@192.168.159.128 '
+  -o UserKnownHostsFile=/dev/null <user>@<build-host> '
 P=/mnt/google/Sharp/kagerou/Kagerou-main/poc
 CC=~/android-ndk/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
 cd $P && $CC -O2 -w -Isrc/core -Isrc/devices \

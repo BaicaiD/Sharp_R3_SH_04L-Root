@@ -3,7 +3,7 @@
 > 复核时间：2026-12-14
 > 复核对象：`https://github.com/BaicaiD/Sharp_R3_SH_04L-Root`（本地 clone：`_repo/`）
 > 证据来源（全部可复现，不是推断）：
-> - `ricewine@192.168.159.128:~/sym/kernel.elf`（47,928,582 B，125,751 符号，**同一 4.14.190 构建**）
+> - `<user>@<build-host>:~/sym/kernel.elf`（47,928,582 B，125,751 符号，**同一 4.14.190 构建**）
 > - `~/sh04l_work/SH-04L_030000/LINUX/android/kernel/msm-4.14`（含 `.config`、`rtmutex.c`、`rtmutex_common.h`、`futex.c`、`net/socket.c`、`fs/read_write.c`、`fs/select.c`）
 > - `D:\Google\Sharp\sh04l-running.config`（设备运行态配置，6211 行）
 > - 上游权威材料：CVE-2026-43499 公告、NebuSec IonStack part II 全文、LTP reproducer 描述
@@ -215,8 +215,8 @@ aarch64-linux-gnu-objdump -d --start-address=0x$(nm -n $K | awk '$3=="SyS_setsoc
 ## 8. 证据附录（可复现命令）
 
 ```bash
-ssh -i /d/Google/dsh-ssh/sh04l_kbuild_key -o IdentitiesOnly=yes -o BatchMode=yes \
-    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ricewine@192.168.159.128
+ssh -i <path/to/ssh_key> -o IdentitiesOnly=yes -o BatchMode=yes \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null <user>@<build-host>
 K=~/sym/kernel.elf; O=aarch64-linux-gnu-objdump
 
 nm -n $K | egrep ' (init_task|init_cred|selinux_state|empty_zero_page|inet6_protos|core_pattern)$'

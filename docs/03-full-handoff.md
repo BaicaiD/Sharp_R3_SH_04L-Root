@@ -18,7 +18,7 @@
 |---|---|
 | 设备 | SH-04L / 序列号 `357787090909137` / `4.14.190-perf #5` / Android 11 |
 | adb | `C:\Tools\platform-tools-latest-windows\platform-tools\adb.exe` |
-| 构建机 | `ricewine@192.168.159.128`（Ubuntu 22.04 / 12 核 / 15 GB） |
+| 构建机 | `<user>@<build-host>`（Ubuntu 22.04 / 12 核 / 15 GB） |
 | SSH 私钥 | `D:\Google\dsh-ssh\sh04l_kbuild_key`（`cd` 到该目录再用相对路径，否则 Windows ssh.exe 解析失败） |
 | 共享目录 | Windows `D:\Google\` ↔ Linux `/mnt/google/`（双向实时） |
 | NDK | `~/android-ndk/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang` |
@@ -47,9 +47,9 @@ adb devices          # 应看到 357787090909137	device
 
 **SSH 连接（注意先 cd）**
 ```bash
-cd /d/Google/dsh-ssh && ssh -i ./sh04l_kbuild_key \
+cd <ssh_key_dir> && ssh -i ./<ssh_key> \
   -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
-  -o UserKnownHostsFile=/dev/null ricewine@192.168.159.128 '<cmd>'
+  -o UserKnownHostsFile=/dev/null <user>@<build-host> '<cmd>'
 ```
 > ⚠ 用 `SSH="ssh -i ..."` 变量再 `$SSH` 会丢引号导致认证失败，必须直写。
 
@@ -287,9 +287,9 @@ src/core/kstack.c               改（bug 3 + 宏化）
 ### 编译（零警告）
 
 ```sh
-cd /d/Google/dsh-ssh && ssh -i ./sh04l_kbuild_key \
+cd <ssh_key_dir> && ssh -i ./<ssh_key> \
   -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
-  -o UserKnownHostsFile=/dev/null ricewine@192.168.159.128 '
+  -o UserKnownHostsFile=/dev/null <user>@<build-host> '
 P=/mnt/google/Sharp/kagerou/Kagerou-main/poc
 CC=~/android-ndk/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
 cd $P && $CC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
@@ -332,7 +332,7 @@ done
 ## 7. 下次开工检查表
 
 - [ ] `adb devices` 能看到设备
-- [ ] SSH 能连（`cd /d/Google/dsh-ssh` 后用相对密钥路径）
+- [ ] SSH 能连（`cd <ssh_key_dir>` 后用相对密钥路径）
 - [ ] `~/sym/kernel.elf` 还在（不在就重跑 vmlinux-to-elf）
 - [ ] kgsl 泄漏能拿到 ops（`MAX_TRIES=30`）
 - [ ] slide 能算出且 2MB 对齐
