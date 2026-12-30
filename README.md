@@ -94,18 +94,6 @@ adb shell 'chmod 755 /data/local/tmp/lsp_gl; cd /data/local/tmp && \
 
 ## 原理
 
-```mermaid
-flowchart LR
-    A["FUTEX_CMP_REQUEUE_PI<br/>rt_waiter 悬空 UAF"] --> B["rt_sigreturn<br/>栈上伪造 fops"]
-    B --> C["rb_erase 受控写<br/>configfs 任意读写"]
-    C --> D["遍历 task 链表<br/>改写 cred → uid=0"]
-    D --> E["LSP_KEYRING_OPEN<br/>注入自签证书"]
-    E --> F["设备端 ELF 绝对化<br/>PKCS#7 / SHA-512 签名"]
-    F --> G["insmod kernelsu.ko<br/>ksud install"]
-    G --> H["BakaSU 接管 su<br/>u:r:ksu:s0"]
-    H --> I["zygiskd + zygote 重启<br/>ZygiskNext / LSPosed"]
-```
-
 1. **内核提权**：futex PI UAF 构造内核栈载体，经 `rb_erase` 受控写获得 configfs 任意读写，最终改写自身 `cred` 拿到 `uid=0`。
 2. **签名与加载**：打开 `builtin_trusted_keys` 权限后注入自签证书；按当前 `kaslr_base` 对 `.ko` 做符号绝对化与 PKCS#7/SHA-512 签名，再 `insmod`。
 3. **4.14 适配**：补齐 syscall ABI、supercall、tracepoint、SELinux domain 与 allowlist；在 `< 4.17` 禁用不兼容的 32 位 compat syscall hook（否则重启 zygote 时 32 位进程会在 bionic linker 阶段 `ENOSYS` 崩溃）。
