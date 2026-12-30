@@ -140,6 +140,8 @@ FUTEX_CMP_REQUEUE_PI → -EDEADLK（rt_waiter 悬空 UAF）
 
 ### 同款设备可用性
 
+**不能保证所有 SH-04L 都能用，只保证构建完全一致的设备可以直接使用。** 型号相同不等于固件相同，关键看内核镜像与漏洞入口是否一致。
+
 | 目标设备 / 内核 | 可用性 | 所需操作 |
 | :--- | :--- | :--- |
 | SH-04L，**构建完全一致**（`03.00.01` / `4.14.190-perf #5`，编译于 `2021-04-26`） | **直接可用** | 运行 Atoll 即可；KASLR 每次开机随机不影响，符号绝对化与签名按当前 `kbase` 运行时重算 |
@@ -153,6 +155,10 @@ adb shell getprop ro.build.fingerprint   # DOCOMO/SH-04L/SH-04L:11/S2351/03.00.0
 adb shell uname -a                       # 4.14.190-perf #5 SMP PREEMPT Mon Apr 26 05:07:29 JST 2021
 adb shell getprop ro.build.version.incremental
 ```
+
+- **全部对得上**：223 个内核符号偏移与 `task` / `cred` 结构偏移都来自同一份内核镜像，可直接运行 Atoll；KASLR 每次开机随机不影响，符号绝对化与签名按当前 `kbase` 运行时重算。
+- **OTA 过或内核构建号不同**：符号与 task 偏移会变，futex / kgsl 漏洞也可能已被安全补丁修复；需先验证提权链，再重新导出 `syms_runtime.txt`、核对 `offsets.h` 并重编 `.ko`。
+- **其他机型**：内存布局与偏移都不同，需另行移植漏洞偏移与 4.14 兼容补丁。
 
 ### 其他注意
 
