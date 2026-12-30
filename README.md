@@ -142,9 +142,17 @@ FUTEX_CMP_REQUEUE_PI → -EDEADLK（rt_waiter 悬空 UAF）
 
 | 目标设备 / 内核 | 可用性 | 所需操作 |
 | :--- | :--- | :--- |
-| SH-04L，内核构建完全一致（`4.14.190-perf #5` / Android 11） | **直接可用** | 运行 Atoll 即可；KASLR 每次开机随机不影响，符号绝对化与签名按当前 `kbase` 运行时重算 |
-| SH-04L，内核小版本 / 构建号不同 | **需重新适配** | 重新导出 `manager/bakasu/syms_runtime.txt` 的符号偏移，核对 `exploit/src/devices/sh04l/offsets.h`，并重编 `.ko` |
+| SH-04L，**构建完全一致**（`03.00.01` / `4.14.190-perf #5`，编译于 `2021-04-26`） | **直接可用** | 运行 Atoll 即可；KASLR 每次开机随机不影响，符号绝对化与签名按当前 `kbase` 运行时重算 |
+| SH-04L，但 OTA 过或内核构建号不同 | **需重新适配** | 先确认漏洞入口仍在，再重新导出 `manager/bakasu/syms_runtime.txt` 的符号偏移，核对 `exploit/src/devices/sh04l/offsets.h`，并重编 `.ko` |
 | 其他机型或内核版本 | **不可用 / 需移植** | 需另行移植漏洞偏移、task 偏移与 4.14 兼容补丁 |
+
+换机前先用三条命令自查，全部对得上才可直接用：
+
+```bash
+adb shell getprop ro.build.fingerprint   # DOCOMO/SH-04L/SH-04L:11/S2351/03.00.01:user/release-keys
+adb shell uname -a                       # 4.14.190-perf #5 SMP PREEMPT Mon Apr 26 05:07:29 JST 2021
+adb shell getprop ro.build.version.incremental
+```
 
 ### 其他注意
 
