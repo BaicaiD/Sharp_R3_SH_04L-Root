@@ -1,10 +1,12 @@
 #!/bin/bash
-# build_apk.sh — 在构建 VM 上运行（无 Gradle 手工链）
-# 前置：源码已同步到 ~/lspbuild/{exploit/src, manager}
-# 产物：~/lspbuild/out/LSPRootManager.apk + 四个 arm64 原生二进制
+# Atoll APK 构建脚本（无 Gradle 手工链，从仓库根目录读取源码）
+# 用法：在 Linux x86_64 构建机执行 bash manager/apk/build.sh
+# 依赖：JDK 17、Android build-tools (aapt2/aidl/d8/zipalign/apksigner)、
+#       NDK r25c、Shizuku API jar；路径可通过 AB / NDK_HOME / SRC / OUT 覆盖。
+# 产物：manager/LSPRootManager.apk + 四个 arm64 原生二进制
 set -e
 
-AB=$HOME/apkbuild
+AB=${AB:-$HOME/apkbuild}
 JDK=$AB/jdk-17.0.21.1+2/bin
 export JAVA_HOME=$AB/jdk-17.0.21.1+2
 export PATH="$JDK:$PATH"
@@ -13,10 +15,11 @@ PLAT=$AB/plat/android-12/android.jar
 API=$AB/shizuku_api/classes.jar
 PROV=$AB/shizuku_provider/classes.jar
 SAIDL=$AB/shizuku_aidl/classes.jar   # moe.shizuku.server.* AIDL stubs（api 的运行时依赖）
-CC=$HOME/android-ndk/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
+NDK_HOME=${NDK_HOME:-$HOME/android-ndk/android-ndk-r25c}
+CC=$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
 
-SRC=$HOME/lspbuild
-OUT=$SRC/out
+SRC=${SRC:-$(cd "$(dirname "$0")/../.." && pwd)}
+OUT=${OUT:-$SRC/out}
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/staging/lib/arm64-v8a"
 
@@ -42,7 +45,16 @@ echo "==== [2/7] AIDL ===="
   "$SRC/manager/apk/aidl/com/sh04l/lspmanager/ILspUserService.aidl"
 find "$OUT/gen" -name '*.java'
 
-echo "==== [3/7] javac ===="
+echo "==== [3/7] aapt2 compile + link (含 R.java) ===="
+"$BT/aapt2" compile --dir "$SRC/manager/apk/res" -o "$OUT/res.zip"
+"$BT/aapt2" link -o "$OUT/base.apk" -I "$PLAT" \
+  --manifest "$SRC/manager/apk/AndroidManifest.xml" \
+  --min-sdk-version 30 --target-sdk-version 31 \
+  --version-code 1 --version-name 1.0 --auto-add-overlay \
+  --java "$OUT/gen" \
+  "$OUT/res.zip"
+
+echo "==== [4/7] javac ===="
 "$JDK/javac" -source 8 -target 8 -encoding UTF-8 \
   -bootclasspath "$PLAT" \
   -cp "$PLAT:$API:$PROV:$SAIDL:$BT/core-lambda-stubs.jar" \
@@ -50,21 +62,18 @@ echo "==== [3/7] javac ===="
   $(find "$SRC/manager/apk/src" "$OUT/gen" -name '*.java')
 test -f "$OUT/classes/com/sh04l/lspmanager/MainActivity.class"
 
-echo "==== [4/7] d8 → classes.dex ===="
+echo "==== [5/7] d8 → classes.dex ===="
 "$BT/d8" --release --lib "$PLAT" --min-api 30 --output "$OUT/dex" \
   $(find "$OUT/classes" -name '*.class') "$API" "$PROV" "$SAIDL"
 test -f "$OUT/dex/classes.dex"
 
-echo "==== [5/7] aapt2 link ===="
-"$BT/aapt2" link -o "$OUT/base.apk" -I "$PLAT" \
-  --manifest "$SRC/manager/apk/AndroidManifest.xml" \
-  --min-sdk-version 30 --target-sdk-version 31 \
-  --version-code 1 --version-name 1.0 --auto-add-overlay
-
-echo "==== [6/7] 打包 dex + libs ===="
+echo "==== [6/7] 打包 dex + libs + assets ===="
 cp "$OUT/dex/classes.dex" "$OUT/staging/"
+if [ -d "$SRC/manager/apk/assets" ]; then
+  cp -r "$SRC/manager/apk/assets" "$OUT/staging/assets"
+fi
 if command -v zip >/dev/null 2>&1; then
-  (cd "$OUT/staging" && zip -q -r ../base.apk classes.dex lib)
+  (cd "$OUT/staging" && zip -q -r ../base.apk classes.dex lib assets)
 else
   python3 - "$OUT" <<'PY'
 import sys, os, zipfile
@@ -74,6 +83,12 @@ with zipfile.ZipFile(os.path.join(out, 'base.apk'), 'a', zipfile.ZIP_DEFLATED) a
     libdir = os.path.join(out, 'staging/lib/arm64-v8a')
     for f in os.listdir(libdir):
         z.write(os.path.join(libdir, f), 'lib/arm64-v8a/' + f)
+    assets = os.path.join(out, 'staging/assets')
+    if os.path.isdir(assets):
+        for root, _, files in os.walk(assets):
+            for f in files:
+                p = os.path.join(root, f)
+                z.write(p, os.path.relpath(p, os.path.join(out, 'staging')))
 PY
 fi
 
@@ -88,5 +103,6 @@ fi
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
   --out "$OUT/LSPRootManager.apk" "$OUT/aligned.apk"
 "$BT/apksigner" verify "$OUT/LSPRootManager.apk" && echo "SIGN OK"
-ls -la "$OUT/LSPRootManager.apk"
+cp "$OUT/LSPRootManager.apk" "$SRC/manager/LSPRootManager.apk"
+ls -la "$SRC/manager/LSPRootManager.apk"
 echo "BUILD DONE"

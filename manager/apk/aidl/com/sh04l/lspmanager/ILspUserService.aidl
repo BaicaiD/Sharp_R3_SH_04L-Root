@@ -23,4 +23,13 @@ interface ILspUserService {
 
     // 以 shell 身份运行任意 sh 命令（例如 su -c id 测试）
     String sh(String cmd) = 4;
+
+    // 交接模式：带 LSP_KEYRING_OPEN=1 跑 lsp_gl --lsp，
+    // 提权后以 root 执行 /data/local/tmp/bakasu/handoff_bakasu.sh 完成
+    // keyadd → insmod BakaSU LKM → ksud install → 停 lspd 的授权交接。
+    String exploitBakasu(int managerUid) = 5;
+
+    // late-load 下的模块管理：merge|zygote|lsposed|list|remove <id>|update <id>
+    // 通过 BakaSU su 以 root 执行 /data/local/tmp/bakasu/ksu_modules.sh
+    String module(String args) = 6;
 }

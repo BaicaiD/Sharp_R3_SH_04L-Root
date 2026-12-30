@@ -1,6 +1,6 @@
 #!/bin/bash
 # BakaSU LKM for SH-04L (4.14.190-perf) — VM 端复现构建脚本
-# 在 ricewine@192.168.219.129 上执行（环境已就绪，见 README §3）
+# 在 Linux 构建机上执行；路径按本机环境调整（见根目录 README）
 set -e
 K=$HOME/sh04l_src/SH-04L_030000/LINUX/android/kernel/msm-4.14
 O=$HOME/kb_sh04l
@@ -42,10 +42,10 @@ gcc -O2 -Wall "$(dirname "$0")/../native/kopatch.c" -o "$HOME/modsign/kopatch-x8
 # 4) 符号偏移表（kernel.elf → name offset-from-_text；_text=0xffffff8008080000）
 if [ ! -f "$HOME/modsign/syms.txt" ]; then
   python3 - <<'PY'
-import subprocess
+import os, subprocess
 text = 0xffffff8008080000
-out = subprocess.run(["nm", "/home/ricewine/sym/kernel.elf"], capture_output=True, text=True).stdout
-with open("/home/ricewine/modsign/syms.txt", "w") as f:
+out = subprocess.run(["nm", os.path.expanduser("~/sym/kernel.elf")], capture_output=True, text=True).stdout
+with open(os.path.expanduser("~/modsign/syms.txt"), "w") as f:
     for line in out.splitlines():
         p = line.split()
         if len(p) == 3 and p[1] in "tTdDbBrRwWvV":

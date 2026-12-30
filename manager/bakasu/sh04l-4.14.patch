@@ -14,6 +14,29 @@ index 2ca10eb0..cbea6ef7 100644
    endif
  
    kernelsu-objs += hook/syscall_hook_manager.o
+diff --git a/kernel/compat/apatch_conflict.c b/kernel/compat/apatch_conflict.c
+index e6e2f283..f0aa92d3 100644
+--- a/kernel/compat/apatch_conflict.c
++++ b/kernel/compat/apatch_conflict.c
+@@ -1,3 +1,4 @@
++#include <linux/version.h>
+ #include <linux/kthread.h>
+ #include <linux/syslog.h>
+ #include <linux/vmalloc.h>
+@@ -146,5 +147,12 @@ static int detect_conflict_thread(void *data)
+ 
+ void ksu_start_apatch_conflict_check()
+ {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)
++    /* 4.14 do_syslog() takes a char __user *buf and rejects kernel vmalloc
++     * buffers; 5.x+ allows probing the kmsg ring from kernel space.
++     * Skip the KernelPatch/APatch log probe on 4.14 (no KP present here). */
++    kernel_patch_type = KERNEL_PATCH_NOT_FOUND;
++#else
+     kthread_run(detect_conflict_thread, NULL, "detect_apatch_conflict");
++#endif
+ }
+\ No newline at end of file
 diff --git a/kernel/compat/kernel_compat.h b/kernel/compat/kernel_compat.h
 index abf15c14..538cd4f8 100644
 --- a/kernel/compat/kernel_compat.h
@@ -74,6 +97,156 @@ index abf15c14..538cd4f8 100644
  extern ssize_t ksu_kernel_read_compat(struct file *p, void *buf, size_t count, loff_t *pos);
  extern ssize_t ksu_kernel_write_compat(struct file *p, const void *buf, size_t count, loff_t *pos);
  
+diff --git a/kernel/core/init.c b/kernel/core/init.c
+index 38288fea..fad3b44d 100644
+--- a/kernel/core/init.c
++++ b/kernel/core/init.c
+@@ -250,7 +250,6 @@ int __init kernelsu_init(void)
+     ksu_selinux_hide_init();
+     ksu_shell_su_adb_only_init();
+ 
+-    ksu_supercalls_init();
+     ksu_app_profile_init();
+ 
+     ksu_setuid_hook_init();
+@@ -275,6 +274,9 @@ int __init kernelsu_init(void)
+ 
+         ksu_stop_ksud_execve_hook();
+         ksu_hook_init();
++        /* 4.14: ksu_syscall_hook_init() clears syscall_hooks[], so register
++         * the reboot supercall hook AFTER the hook table is initialized. */
++        ksu_supercalls_init();
+ 
+         ksu_throne_tracker_init();
+         ksu_observer_init();
+diff --git a/kernel/hook/arm64/syscall_hook.c b/kernel/hook/arm64/syscall_hook.c
+index 7a4ae2d5..4c2cea92 100644
+--- a/kernel/hook/arm64/syscall_hook.c
++++ b/kernel/hook/arm64/syscall_hook.c
+@@ -27,6 +27,23 @@ syscall_fn_t *ksu_compat_syscall_table = NULL;
+ int ksu_compat_dispatcher_nr = -1;
+ #endif
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0)
++/* 4.14 arm64 sys_call_table entries take syscall arguments in x0..x6,
++ * NOT struct pt_regs * (that ABI arrived with 4.17). */
++typedef long (*ksu_syscall_legacy_fn)(unsigned long, unsigned long, unsigned long,
++                                      unsigned long, unsigned long, unsigned long,
++                                      unsigned long);
++long __nocfi ksu_call_syscall(int nr, const struct pt_regs *regs)
++{
++#ifdef CONFIG_COMPAT
++    if (is_compat_task())
++        return ksu_compat_syscall_table[nr](regs);
++#endif
++    return ((ksu_syscall_legacy_fn)ksu_syscall_table[nr])(
++        regs->regs[0], regs->regs[1], regs->regs[2], regs->regs[3],
++        regs->regs[4], regs->regs[5], regs->regs[6]);
++}
++#else
+ long __nocfi ksu_call_syscall(int nr, const struct pt_regs *regs)
+ {
+ #ifdef CONFIG_COMPAT
+@@ -35,6 +52,7 @@ long __nocfi ksu_call_syscall(int nr, const struct pt_regs *regs)
+ #endif
+     return ksu_syscall_table[nr](regs);
+ }
++#endif
+ 
+ // Hook registration table — read with READ_ONCE from tracepoint/dispatcher
+ // context, written with WRITE_ONCE from init/exit context.
+@@ -246,7 +264,11 @@ static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
+     if (!ksu_syscall_table || max_slots <= 0)
+         return 0;
+ 
++    #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0)
++    ni_syscall = (unsigned long)ksu_resolve_symbol_for_functable_hook("sys_ni_syscall");
++#else
+     ni_syscall = (unsigned long)ksu_resolve_symbol_for_functable_hook("__arm64_sys_ni_syscall");
++#endif
+ 
+     pr_info("sys_ni_syscall: 0x%lx\n", ni_syscall);
+ 
+@@ -272,7 +294,11 @@ static int __init ksu_compat_find_ni_syscall_slots(int *out_slots, int max_slots
+     if (!ksu_compat_syscall_table || max_slots <= 0)
+         return 0;
+ 
++    #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0)
++    ni_syscall = (unsigned long)ksu_resolve_symbol_for_functable_hook("sys_ni_syscall");
++#else
+     ni_syscall = (unsigned long)ksu_resolve_symbol_for_functable_hook("__arm64_sys_ni_syscall");
++#endif
+ 
+     pr_info("compat_sys_ni_syscall: 0x%lx\n", ni_syscall);
+ 
+@@ -294,6 +320,35 @@ static int __init ksu_compat_find_ni_syscall_slots(int *out_slots, int max_slots
+ // read it from arm32 r7 (pt_regs.regs[7]).
+ // Validates that syscallno matches our dispatcher slot (i.e. we redirected it),
+ // otherwise it's a spurious call — return -ENOSYS.
++#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0)
++/* On 4.14 __sys_trace restores x0..x7 from pt_regs before blr x16, so the
++ * dispatcher receives arg0 in x0 instead of pt_regs*. Recover pt_regs from
++ * current (== exception stack pointer) and drive the hooks from there. */
++static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *unused)
++{
++    struct pt_regs *regs = task_pt_regs(current);
++    int orig_nr = (int)PT_REGS_ORIG_SYSCALL(regs);
++    long ret;
++
++    if (regs->syscallno != ksu_dispatcher_nr)
++        return -ENOSYS;
++    if (regs->syscallno == orig_nr)
++        return -ENOSYS;
++
++    regs->syscallno = orig_nr;
++    PT_REGS_ORIG_SYSCALL(regs) = orig_nr;
++
++    if (likely(orig_nr >= 0 && orig_nr < __NR_syscalls)) {
++        ksu_syscall_hook_fn fn = READ_ONCE(syscall_hooks[orig_nr]);
++        if (likely(fn)) {
++            ret = fn(orig_nr, regs);
++            regs->regs[0] = ret;
++            return ret;
++        }
++    }
++    return -ENOSYS;
++}
++#else
+ static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
+ {
+     int orig_nr;
+@@ -345,6 +400,7 @@ compat:
+     return -ENOSYS;
+ #endif
+ }
++#endif
+ 
+ // Register a handler into the dispatcher's routing table.
+ // Does not modify the syscall table — the dispatcher slot is shared by all hooks.
+@@ -416,6 +472,7 @@ bool ksu_has_compat_syscall_hook(int nr)
+ }
+ #endif
+ 
++
+ void __init ksu_syscall_hook_init(void)
+ {
+     int ni_slot;
+@@ -457,6 +514,7 @@ init_compat_dispatcher:
+         return;
+ 
+     // Find one ni_syscall slot for the dispatcher
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
+     if (ksu_compat_find_ni_syscall_slots(&ni_slot, 1) < 1) {
+         pr_err("failed to find ni_syscall slot for compat dispatcher\n");
+         return;
+@@ -466,6 +524,7 @@ init_compat_dispatcher:
+     ksu_compat_syscall_table_hook(ksu_compat_dispatcher_nr, (syscall_fn_t)ksu_syscall_dispatcher, NULL);
+     pr_info("compat dispatcher installed at slot %d\n", ksu_compat_dispatcher_nr);
+ #endif
++#endif
+ }
+ 
+ void __exit ksu_syscall_hook_exit(void)
 diff --git a/kernel/hook/syscall_hook.h b/kernel/hook/syscall_hook.h
 index 47df6b91..6c2c08bf 100644
 --- a/kernel/hook/syscall_hook.h
@@ -91,6 +264,51 @@ index 47df6b91..6c2c08bf 100644
  #endif
  
  extern syscall_fn_t *ksu_syscall_table;
+diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
+index 6baa6ccc..9d64d83b 100644
+--- a/kernel/hook/syscall_hook_manager.c
++++ b/kernel/hook/syscall_hook_manager.c
+@@ -32,12 +32,21 @@
+ // sys_enter handler: redirect hooked syscalls to the dispatcher
+ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
+ {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0)
++    /* 4.14: the per-task KSU mark is not inherited across fork(), so processes
++     * spawned after late-load never reach the hooks. Syscall tracing is enabled
++     * for all tasks on this kernel; let every task enter the dispatcher and
++     * rely on each hook's own permission checks (magic number / allowlist). */
++#else
+     if (!ksu_task_marked(current))
+         return;
++#endif
+ 
+ #ifdef CONFIG_COMPAT
+     if (unlikely(ksu_is_compat_task())) {
+-#if defined(__aarch64__)
++#if defined(__aarch64__) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
++        /* 4.14 compat syscalls use a different ABI; redirecting them makes
++         * 32-bit processes abort in bionic linker with ENOSYS on stat(/proc/self/exe). */
+         if (ksu_compat_dispatcher_nr >= 0 && ksu_has_compat_syscall_hook(id)) {
+             struct pt_regs *current_regs = task_pt_regs(current);
+ 
+@@ -259,7 +268,7 @@ void __init ksu_syscall_hook_manager_init(void)
+     ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
+     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
+ 
+-#if defined(CONFIG_COMPAT) && defined(__aarch64__)
++#if defined(CONFIG_COMPAT) && defined(__aarch64__) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
+     ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(setresuid32), ksu_hook_setresuid);
+     ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(execve), ksu_hook_execve);
+     ksu_register_compat_syscall_hook(ksu_get_compat_syscall_no(execveat), ksu_hook_execveat);
+@@ -294,7 +303,7 @@ void __exit ksu_syscall_hook_manager_exit(void)
+     ksu_unregister_syscall_hook(__NR_newfstatat);
+     ksu_unregister_syscall_hook(__NR_faccessat);
+ 
+-#if defined(CONFIG_COMPAT) && defined(__aarch64__)
++#if defined(CONFIG_COMPAT) && defined(__aarch64__) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
+     ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(setresuid32));
+     ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(execve));
+     ksu_unregister_compat_syscall_hook(ksu_get_compat_syscall_no(execveat));
 diff --git a/kernel/manager/manager_observer.h b/kernel/manager/manager_observer.h
 index 758c1343..369152d4 100644
 --- a/kernel/manager/manager_observer.h
@@ -105,6 +323,58 @@ index 758c1343..369152d4 100644
  static inline int ksu_observer_init(void)
  {
      return 0;
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+index ac798e8d..40783f23 100644
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -21,6 +21,7 @@
+ #include "supercall/internal.h"
+ #include "arch.h"
+ #include "policy/allowlist.h"
++#include "policy/app_profile.h"
+ #include "policy/feature.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "runtime/ksud.h"
+@@ -56,6 +57,13 @@ static int do_grant_root(void __user *arg)
+     __u32 audit_euid = ksu_get_uid_t(current_euid());
+ 
+     pr_info("allow root for: %d\n", audit_uid);
++    if (ksu_get_uid_t(current_euid()) == 0 && allow_shell) {
++        /* 4.14 LKM bootstrap: lspd supplies uid=0 in u:r:shell:s0, where
++         * setuid(2000) is denied by sepolicy; transition this already-root
++         * caller straight to the ksu domain so ksud install can access /data/adb. */
++        escape_to_root_for_init();
++        return 0;
++    }
+     ret = escape_with_root_profile();
+     ksu_sulog_emit_grant_root(ret, audit_uid, audit_euid, GFP_KERNEL);
+ 
+diff --git a/kernel/supercall/perm.c b/kernel/supercall/perm.c
+index 6aa8d15c..97420e4c 100644
+--- a/kernel/supercall/perm.c
++++ b/kernel/supercall/perm.c
+@@ -7,6 +7,7 @@
+ #include "objsec.h"
+ 
+ #include "compat/kernel_compat.h"
++#include "ksu.h"
+ 
+ bool only_manager(void)
+ {
+@@ -36,7 +37,10 @@ bool always_allow(void)
+ 
+ bool allowed_for_su(void)
+ {
+-    bool is_allowed = is_manager() || ksu_is_allow_uid_for_current(ksu_get_uid_t(current_uid()));
+-
+-    return is_allowed;
++    /* 4.14 LKM late-load bootstrap: allow_shell=1 grants the shell/root
++     * caller access to GRANT_ROOT so it can enter the ksu SELinux domain
++     * and run ksud install before /data/adb/ksu allowlist exists. */
++    if (allow_shell)
++        return true;
++    return is_manager() || ksu_is_allow_uid_for_current(ksu_get_uid_t(current_uid()));
+ }
 diff --git a/kernel/supercall/supercall.c b/kernel/supercall/supercall.c
 index bdd763f9..f2405e75 100644
 --- a/kernel/supercall/supercall.c

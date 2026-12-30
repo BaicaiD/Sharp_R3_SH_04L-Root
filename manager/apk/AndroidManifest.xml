@@ -9,10 +9,11 @@
 
     <application
         android:name=".App"
-        android:label="LSP Root Manager"
+        android:label="Atoll"
+        android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:extractNativeLibs="true"
-        android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
         <activity
             android:name=".MainActivity"

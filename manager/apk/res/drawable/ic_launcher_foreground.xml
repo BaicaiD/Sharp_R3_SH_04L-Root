@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Atoll 斜体井号（#）Adaptive Icon 前景，右倾 12°，居中适中尺寸 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 两条斜竖笔（围绕中心 54,54 斜切 12°） -->
+    <path
+        android:pathData="M48.83,36 L41.17,72 M66.83,36 L59.17,72"
+        android:strokeColor="#FF475A2D"
+        android:strokeWidth="7"
+        android:strokeLineCap="round" />
+    <!-- 两条横笔 -->
+    <path
+        android:pathData="M37.91,45 L73.91,45 M34.09,63 L70.09,63"
+        android:strokeColor="#FF475A2D"
+        android:strokeWidth="7"
+        android:strokeLineCap="round" />
+</vector>
